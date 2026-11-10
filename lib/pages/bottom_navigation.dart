@@ -230,6 +230,10 @@ class _BottomNavigationState extends State<BottomNavigation> {
         child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
           stream: _notificationsCollection
               .where('read', isEqualTo: false)
+              // PERF: this listener lives for the whole session. Bounded so
+              // a user with a huge unread backlog can't make it unbounded;
+              // the badge only needs a count up to this cap.
+              .limit(100)
               .snapshots(),
           builder: (context, snap) {
             final unreadDocs = snap.data?.docs ?? const [];

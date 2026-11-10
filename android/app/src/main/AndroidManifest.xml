@@ -60,9 +60,12 @@
         android:label="Amoeba"
         android:icon="@mipmap/launcher_icon"
         android:requestLegacyExternalStorage="true"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="false"
         android:networkSecurityConfig="@xml/network_security_config"
-        tools:replace="android:label">
+        tools:replace="android:label,android:allowBackup,android:fullBackupContent,android:dataExtractionRules">
 
         <!-- Google Mobile Ads app ID
              TODO: Replace with your real ad app ID before release. -->

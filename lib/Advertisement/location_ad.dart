@@ -4,6 +4,68 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
 
+/// Process-wide cache for what every [LocationAdWidget] instance needs.
+///
+/// OLD: each banner instance (the homepage inserts one every 4 products)
+/// ran its own `collection('ads').get()` — the WHOLE ads collection — plus its
+/// own high-accuracy GPS fix. Scrolling a long feed meant dozens of identical
+/// full-collection reads and GPS fixes, and paginating the feed would have
+/// multiplied that.
+/// NEW: one shared, de-duplicated (in-flight requests are joined) fetch per
+/// [_adsTtl], and one GPS fix per [_posTtl]. Ads change rarely and are
+/// published through an admin approval flow, so minutes-old data is fine.
+class _AdSource {
+  _AdSource._();
+
+  static const Duration _adsTtl = Duration(minutes: 10);
+  static const Duration _posTtl = Duration(minutes: 5);
+
+  static List<Map<String, dynamic>>? _ads;
+  static DateTime? _adsAt;
+  static Future<List<Map<String, dynamic>>>? _adsInFlight;
+
+  static Position? _pos;
+  static DateTime? _posAt;
+  static Future<Position?>? _posInFlight;
+
+  static Future<List<Map<String, dynamic>>> ads() {
+    final at = _adsAt;
+    if (_ads != null && at != null && DateTime.now().difference(at) < _adsTtl) {
+      return Future.value(_ads);
+    }
+    return _adsInFlight ??= () async {
+      try {
+        final snap = await FirebaseFirestore.instance.collection('ads').get();
+        _ads = snap.docs.map((d) => d.data()).toList(growable: false);
+        _adsAt = DateTime.now();
+        return _ads!;
+      } finally {
+        _adsInFlight = null;
+      }
+    }();
+  }
+
+  static Future<Position?> position(
+      Future<Position?> Function() resolve) {
+    final at = _posAt;
+    if (_pos != null && at != null && DateTime.now().difference(at) < _posTtl) {
+      return Future.value(_pos);
+    }
+    return _posInFlight ??= () async {
+      try {
+        final p = await resolve();
+        if (p != null) {
+          _pos = p;
+          _posAt = DateTime.now();
+        }
+        return p;
+      } finally {
+        _posInFlight = null;
+      }
+    }();
+  }
+}
+
 class LocationAdWidget extends StatefulWidget {
   /// Pass a label like 'Large Banner (320×100)' to filter by size.
   /// Defaults to 'Large Banner (320×100)' when null.
@@ -53,17 +115,16 @@ class _LocationAdWidgetState extends State<LocationAdWidget> {
   // ── Load nearby ad from Firestore ──────────────────────────────────────────
   Future<void> _loadNearbyAd() async {
     try {
-      final position = await _getCurrentPosition();
+      final position = await _AdSource.position(_getCurrentPosition);
       if (position == null) {
         _fallbackToAdMob();
         return;
       }
 
-      final snapshot =
-      await FirebaseFirestore.instance.collection('ads').get();
+      // Shared cache — see _AdSource. Same documents, same matching below.
+      final adsList = await _AdSource.ads();
 
-      for (final doc in snapshot.docs) {
-        final data = doc.data();
+      for (final data in adsList) {
 
         // ── Field names match what AdvertisementPage writes ────────────────
         final adLat   = (data['latitude']  as num?)?.toDouble();

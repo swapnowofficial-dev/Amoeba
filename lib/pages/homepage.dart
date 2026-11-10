@@ -13,6 +13,9 @@ import 'package:http/http.dart' as http;
 import '../user_product/product_lists.dart';
 import '../user_product/model/user_product_listing.dart';
 import '../Advertisement/location_ad.dart';
+import '../services/paged_feed.dart';
+import '../services/product_feed.dart';
+import '../services/wishlist_service.dart';
 
 /// Centralised breakpoints — tweak once, affects everything.
 class _BP {
@@ -130,46 +133,53 @@ class _HomePageState extends State<HomePage> {
   // cases need different empty-state artwork (see _buildProductStream).
   int _availableCount = 0;
 
-  static const int _pageSize = 10;
-  int _visibleCount = _pageSize;
+  // ── Pagination (Firestore cursor pagination — see ProductFeed) ────────────
+  // OLD: one live listener over limit(200) + a client-side "show 10 more"
+  // counter (_visibleCount). All 200 docs were read/held up front.
+  // NEW: `_feed` keeps a live listener on only the newest 24 products and
+  // fetches older pages with one-time startAfterDocument reads as the user
+  // scrolls. Pages are merged by id, so nothing is duplicated or re-downloaded.
+  late PagedFeed<ProductDoc> _feed;
+
+  // The search box and distance cut-off (100 km) are applied on the client,
+  // so a freshly fetched page can contribute few or zero visible cards. When
+  // fewer than this many cards are eligible, the next page is fetched
+  // automatically instead of leaving the user staring at a near-empty screen.
+  static const int _kMinEligible = 12;
+
+  // Max consecutive automatic page fetches per trigger (filter change,
+  // search, refresh, first load). Bounds worst-case reads when a narrow
+  // search matches almost nothing. A real scroll to the bottom always works
+  // and re-arms the budget.
+  static const int _kAutoFetchBudget = 4;
+  int _autoBudget = _kAutoFetchBudget;
+
+  // Cards that passed the filters AND are within the 100 km visibility cap.
+  int _eligibleCount = 0;
+  // Identity of the last items list we turned into _processedItems, so a
+  // notify that only toggled loading flags doesn't trigger reprocessing.
+  List<QueryDocumentSnapshot>? _lastItemsRef;
 
   final ScrollController _scrollController = ScrollController();
   bool _showPinnedSearch = false;
 
-  // Single wishlist listener shared by every card — replaces N per-card
-  // StreamBuilders, which were opening one Firestore listener per visible
-  // product (huge overhead at scale, and the main mobile jank source).
-  //
-  // Favourites are held in a ValueNotifier rather than plain state so that
-  // toggling a heart icon repaints only the cards that read it (via
-  // ValueListenableBuilder) instead of rebuilding the entire HomePage tree
-  // on every wishlist change.
-  StreamSubscription<QuerySnapshot>? _wishlistSub;
-  final ValueNotifier<Set<String>> _favoriteIds = ValueNotifier({});
-
-  // Created once and reused for the lifetime of this State, instead of
-  // being built inline inside `_buildProductStream` (which runs on every
-  // rebuild). A fresh `.snapshots()` call returns a brand-new Stream
-  // object each time, so StreamBuilder was tearing down and resubscribing
-  // its Firestore listener on every rebuild (scrolling, filter changes,
-  // etc.) instead of keeping one stable subscription open.
-  late final Stream<QuerySnapshot> _productStream = FirebaseFirestore.instance
-      .collection('UserProductList')
-      .orderBy('createdAt', descending: true)
-      .limit(200)
-      .snapshots();
+  // Wishlist state now lives in the app-wide WishlistService: ONE shared
+  // Firestore listener for Home + Wishlist (+ anything else), exposed as a
+  // ValueNotifier<Set<String>> so only heart icons rebuild on change.
+  final WishlistService _wishlist = WishlistService.instance;
 
   // ─── Lifecycle ────────────────────────────────────────────────────────────
 
   @override
   void initState() {
     super.initState();
-    // Product list renders immediately via its own StreamBuilder below —
+    // Product list renders immediately via the paged feed below —
     // location/profile data loads quietly in the background and patches
     // in (header text, distance sorting) whenever it's ready, without
     // blocking the first frame or the product grid.
+    _createFeed();
     _fetchUserData();
-    _listenWishlist();
+    _wishlist.acquire();
     _searchController.addListener(_onSearchChanged);
     _scrollController.addListener(_onScroll);
   }
@@ -178,8 +188,10 @@ class _HomePageState extends State<HomePage> {
   void dispose() {
     _debounce?.cancel();
     _distanceCache.clear();
-    _wishlistSub?.cancel();
-    _favoriteIds.dispose();
+    _wishlist.release();
+    _feed
+      ..removeListener(_onFeedChanged)
+      ..dispose(); // cancels the live head listener
     _searchController
       ..removeListener(_onSearchChanged)
       ..dispose();
@@ -189,20 +201,77 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
-  void _listenWishlist() {
-    final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return;
-    _wishlistSub = FirebaseFirestore.instance
-        .collection('users')
-        .doc(user.uid)
-        .collection('wishlist')
-        .snapshots()
-        .listen((snap) {
-      // Notifier update — no setState, so this no longer rebuilds the
-      // whole HomePage (header, search bar, filter row, grid) every time
-      // a single item is (un)favourited.
-      _favoriteIds.value = snap.docs.map((d) => d.id).toSet();
+  // ─── Paged feed wiring ────────────────────────────────────────────────────
+
+  /// (Re)creates the feed for the current category selection. Called once
+  /// from initState and again only when the category filter changes — NEVER
+  /// on scroll, so scrolling can't create listeners.
+  void _createFeed() {
+    final old = _isFeedInitialised ? _feed : null;
+    old?.removeListener(_onFeedChanged);
+
+    _feed = ProductFeed.create(categories: _selectedFilters.toSet())
+      ..addListener(_onFeedChanged)
+      ..start();
+    _isFeedInitialised = true;
+
+    _autoBudget = _kAutoFetchBudget;
+    _lastItemsRef = null;
+    _lastDocs = null;
+    _lastDocsFingerprint = '';
+    _processedFingerprint = '';
+    _processedItems = [];
+    _eligibleCount = 0;
+    _availableCount = 0;
+
+    // Dispose after the frame so a ListenableBuilder still holding the old
+    // notifier can detach cleanly first.
+    if (old != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+    }
+  }
+
+  bool _isFeedInitialised = false;
+
+  /// Runs on every feed notification (new products, page loaded, errors…).
+  /// Only re-processes when the actual item list changed.
+  void _onFeedChanged() {
+    if (!mounted) return;
+    final items = _feed.items;
+    if (identical(items, _lastItemsRef)) return; // only loading flags changed
+    _lastItemsRef = items;
+
+    final fp = _fingerprint(items);
+    if (fp == _lastDocsFingerprint) return; // same docs/status — skip
+    _lastDocsFingerprint = fp;
+    _lastDocs = items;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _processItems(items);
     });
+  }
+
+  /// After each processing run: if the screen would be (nearly) empty and
+  /// more pages exist, fetch the next one automatically (bounded budget).
+  void _maybeAutoLoadMore() {
+    if (!mounted) return;
+    if (!_feed.hasMore || _feed.isLoadingMore || _feed.isInitialLoading) return;
+    if (_feed.loadMoreError != null || _feed.error != null) return;
+
+    final needsMore = _eligibleCount < _kMinEligible;
+    final shortContent = _scrollController.hasClients &&
+        _scrollController.position.maxScrollExtent -
+                _scrollController.position.pixels <
+            400;
+    if ((needsMore || shortContent) && _autoBudget > 0) {
+      _autoBudget--;
+      _feed.loadMore();
+    }
+  }
+
+  /// User-initiated retry of a failed "load older" request.
+  void _retryLoadMore() {
+    _autoBudget = _kAutoFetchBudget;
+    _feed.loadMore();
   }
 
   void _onScroll() {
@@ -213,14 +282,15 @@ class _HomePageState extends State<HomePage> {
       setState(() => _showPinnedSearch = shouldShow);
     }
 
+    // Near the bottom → ask for the next page. PagedFeed ignores the call if
+    // a request is already running or nothing is left, and we skip it while
+    // a "load older" error is showing so a failing network isn't hammered on
+    // every scroll tick (the footer's Retry button is the way out).
     if (_scrollController.position.pixels >=
-        _scrollController.position.maxScrollExtent - 400) {
-      if (_visibleCount < _processedItems.length) {
-        setState(() {
-          _visibleCount = (_visibleCount + _pageSize)
-              .clamp(_pageSize, _processedItems.length);
-        });
-      }
+            _scrollController.position.maxScrollExtent - 400 &&
+        _feed.loadMoreError == null) {
+      _autoBudget = _kAutoFetchBudget;
+      _feed.loadMore();
     }
   }
 
@@ -232,8 +302,8 @@ class _HomePageState extends State<HomePage> {
       if (newQuery == _searchQuery) return;
       setState(() {
         _searchQuery = newQuery;
-        _visibleCount = _pageSize;
       });
+      _autoBudget = _kAutoFetchBudget;
       if (_lastDocs != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _processItems(_lastDocs!);
@@ -244,19 +314,19 @@ class _HomePageState extends State<HomePage> {
 
   // ─── Refresh ──────────────────────────────────────────────────────────────
 
-  /// Pull-to-refresh handler. The product grid is already live via a
-  /// Firestore stream, so refreshing mainly means: re-check the user's
-  /// location (in case it changed), clear stale distance/geocode caching,
-  /// and recompute + re-sort the currently loaded docs against it.
+  /// Pull-to-refresh handler. Re-checks the user's location (in case it
+  /// changed), clears stale distance/geocode caching, and restarts the feed
+  /// from page one (older pages are dropped — they are not live, so this is
+  /// how deletions/status changes in already-scrolled pages get picked up).
   Future<void> _handleRefresh() async {
     _distanceCache.clear();
-    _lastDocsFingerprint = ''; // force _fingerprint to look "stale" too
-    await _fetchUserData();
-    if (_lastDocs != null) {
+    _autoBudget = _kAutoFetchBudget;
+    await Future.wait([
+      _fetchUserData(),
+      _feed.refresh(),
+    ]);
+    if (mounted && _lastDocs != null) {
       await _processItems(_lastDocs!);
-    }
-    if (mounted) {
-      setState(() => _visibleCount = _pageSize);
     }
   }
 
@@ -462,6 +532,7 @@ class _HomePageState extends State<HomePage> {
     // Multiple items sharing a location string only pay for one geocode.
     final Map<String, List<Map<String, dynamic>>> pendingGeocode = {};
     int availableCount = 0;
+    int eligible = 0;
 
     try {
       for (final doc in docs) {
@@ -555,6 +626,10 @@ class _HomePageState extends State<HomePage> {
             (a, b) =>
             (a['distance'] as double).compareTo(b['distance'] as double),
       );
+      // Only cards within the 100 km visibility cap are actually rendered.
+      eligible = candidates
+          .where((e) => (e['distance'] as double) <= 100)
+          .length;
     } catch (e) {
       if (kDebugMode) debugPrint('_processItems error: $e');
     } finally {
@@ -566,7 +641,7 @@ class _HomePageState extends State<HomePage> {
         _processedItems = candidates;
         _availableCount = availableCount;
         _processedFingerprint = fp;
-        if (_visibleCount < _pageSize) _visibleCount = _pageSize;
+        _eligibleCount = eligible;
       });
     }
 
@@ -576,6 +651,9 @@ class _HomePageState extends State<HomePage> {
       final next = _pendingDocs!;
       _pendingDocs = null;
       _processItems(next);
+    } else {
+      // Settled → decide whether the (filtered) screen needs another page.
+      WidgetsBinding.instance.addPostFrameCallback((_) => _maybeAutoLoadMore());
     }
   }
 
@@ -1204,11 +1282,14 @@ class _HomePageState extends State<HomePage> {
     );
 
     if (filters != null && mounted) {
+      // Categories are filtered server-side (whereIn), so a change means a
+      // new query → a fresh feed (one listener swapped for another).
+      final changed = !setEquals(filters.toSet(), _selectedFilters.toSet());
       setState(() {
         _selectedFilters = filters;
-        _visibleCount = _pageSize;
+        if (changed) _createFeed();
       });
-      if (_lastDocs != null) _processItems(_lastDocs!);
+      if (!changed && _lastDocs != null) _processItems(_lastDocs!);
     }
   }
 
@@ -1235,43 +1316,37 @@ class _HomePageState extends State<HomePage> {
   /// Returns a single sliver (via [SliverMainAxisGroup]) that plugs
   /// directly into the outer CustomScrollView. Cards are only built when
   /// they scroll into view.
+  ///
+  /// Driven by the PagedFeed (ChangeNotifier) instead of a StreamBuilder over
+  /// a 200-doc listener. Side effects (re-processing, auto-loading) live in
+  /// [_onFeedChanged], NOT here, so build stays pure.
   Widget _buildProductStream(BuildContext context) {
-    return StreamBuilder<QuerySnapshot>(
-      stream: _productStream,
-      builder: (context, snapshot) {
-        if (snapshot.hasError) {
-          if (kDebugMode) debugPrint('Firestore error: ${snapshot.error}');
+    return ListenableBuilder(
+      listenable: _feed,
+      builder: (context, _) {
+        // Initial load failed and there is nothing to show → error + retry.
+        if (_feed.error != null && _feed.items.isEmpty) {
+          if (kDebugMode) debugPrint('Product feed error: ${_feed.error}');
           return SliverToBoxAdapter(
             child: _buildStatePlaceholder(
               context,
               assetPath: 'assets/images/error_state.png',
               fallbackIcon: Icons.error_outline,
+              onRetry: _feed.retry,
             ),
           );
         }
 
-        if (snapshot.connectionState == ConnectionState.waiting &&
-            _processedItems.isEmpty) {
+        if (_feed.isInitialLoading && _processedItems.isEmpty) {
           // Skeleton grid instead of a spinner: the layout the real grid
           // will occupy is already on screen (same columns, same card
           // shape), just with shimmering placeholders instead of content.
-          // Reads as "loading in" rather than "nothing has happened yet".
           return _buildSkeletonSliver(context);
         }
 
-        if (snapshot.hasData && snapshot.data!.docs.isNotEmpty) {
-          final docs = snapshot.data!.docs;
-          final fp = _fingerprint(docs);
-          if (fp != _lastDocsFingerprint) {
-            _lastDocsFingerprint = fp;
-            _lastDocs = docs;
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted) _processItems(docs);
-            });
-          }
-        }
-
-        if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
+        if (_feed.items.isEmpty) {
+          // Empty collection (or empty for the chosen category) — a real
+          // "nothing here" state, not an error.
           return SliverToBoxAdapter(
             child: _buildStatePlaceholder(
               context,
@@ -1281,42 +1356,30 @@ class _HomePageState extends State<HomePage> {
           );
         }
 
-        // FIX (flash): the old check here was just
-        // `if (_isProcessingItems && _processedItems.isEmpty)`.
-        // `_isProcessingItems` is a plain field, not wired through
-        // setState — it only becomes true once `_processItems` actually
-        // starts running, which happens a frame LATER via the
-        // postFrameCallback above. So on the very frame fresh docs first
-        // arrived, `_isProcessingItems` was still false and
-        // `_processedItems` was still empty, which fell straight through
-        // to the "no items" placeholder below for one frame before
-        // flipping back to a spinner and then finally the real grid:
-        // spinner -> "no products" flash -> spinner -> grid.
-        //
-        // Comparing fingerprints closes that gap: `_lastDocsFingerprint`
-        // is stamped synchronously the instant new docs are seen (right
-        // above), while `_processedFingerprint` is only stamped once
-        // `_processItems` finishes. So `docsPending` is true for the
-        // entire window between "docs arrived" and "processing done",
-        // with no frame in between where the placeholder can sneak in.
+        // `_lastDocsFingerprint` is stamped synchronously when new docs are
+        // seen (in _onFeedChanged), `_processedFingerprint` only once
+        // `_processItems` finishes. Their difference is a reliable
+        // "processing pending" signal with no frame in between where an
+        // empty placeholder could flash (see the original FIX (flash) note).
         final docsPending = _lastDocsFingerprint != _processedFingerprint;
         if ((docsPending || _isProcessingItems) && _processedItems.isEmpty) {
           return _buildSkeletonSliver(context);
         }
 
         if (_processedItems.isEmpty) {
-          // ROOT CAUSE FIX: previously this always showed
-          // no_search_results.png / no_nearby_items.png here, because the
-          // dedicated no_items.png branch above only fires when the raw
-          // Firestore query itself returned zero docs. But once every
-          // remaining listing is 'exchanged' (or belongs to the current
-          // user), the docs are still there — just filtered out client
-          // side in _processItems — so that branch never triggered and
-          // users saw the wrong ("no nearby"/"no search results")
-          // artwork instead of the intended "no items" one. `_availableCount`
-          // is computed BEFORE search/category filters, so ==0 here means
-          // nothing exists to show at all (not just "your search/filter
-          // matched nothing") — that's the real "no items" case.
+          // Everything loaded so far was filtered out client-side (own
+          // listings / exchanged / search / distance). If more pages exist
+          // we are either fetching them right now or the auto-fetch budget
+          // ran out — in both cases don't claim "no results" prematurely.
+          if (_feed.hasMore && (_feed.isLoadingMore || _autoBudget > 0)) {
+            return _buildSkeletonSliver(context);
+          }
+          if (_feed.hasMore) {
+            return SliverToBoxAdapter(child: _buildFooter(context));
+          }
+          // ROOT CAUSE FIX (kept): `_availableCount` is computed BEFORE
+          // search/category filters, so ==0 means nothing exists to show
+          // at all — the real "no items" case.
           if (_availableCount == 0) {
             return SliverToBoxAdapter(
               child: _buildStatePlaceholder(
@@ -1339,23 +1402,41 @@ class _HomePageState extends State<HomePage> {
           );
         }
 
-        final visibleItems = _processedItems.take(_visibleCount).toList();
-
-        final nearby = visibleItems
+        // No more client-side "show 10 more" slicing: every item in
+        // _processedItems is already one server page (or more) the user
+        // scrolled to, so all of them are shown.
+        final nearby = _processedItems
             .where((e) => (e['distance'] as double) <= 15)
             .toList();
-        final midRange = visibleItems
+        final midRange = _processedItems
             .where((e) =>
-        (e['distance'] as double) > 15 &&
-            (e['distance'] as double) <= 100)
+                (e['distance'] as double) > 15 &&
+                (e['distance'] as double) <= 100)
             .toList();
 
         // Only nearby (0-15km) and midRange (15-100km) are shown — items
         // beyond 100km (or whose distance never resolved) are deliberately
-        // not displayed. If that leaves nothing in either bucket even
-        // though _processedItems isn't empty, fall back to the empty-state
-        // placeholder instead of rendering a blank screen.
+        // not displayed.
         if (nearby.isEmpty && midRange.isEmpty) {
+          if (_feed.hasMore) {
+            return SliverToBoxAdapter(
+              child: (_feed.isLoadingMore || _autoBudget > 0)
+                  ? const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 40),
+                      child: Center(
+                        child: SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: _kPrimaryDark,
+                          ),
+                        ),
+                      ),
+                    )
+                  : _buildFooter(context),
+            );
+          }
           return SliverToBoxAdapter(
             child: _buildStatePlaceholder(
               context,
@@ -1365,17 +1446,11 @@ class _HomePageState extends State<HomePage> {
           );
         }
 
-        final hasMore = _visibleCount < _processedItems.length;
-
         return SliverMainAxisGroup(
           slivers: [
             // If there are no items within the nearby (0-15km) bucket,
-            // show a small inline "No nearby items found" note instead of
-            // silently skipping straight to "Around You" — otherwise the
-            // section just vanishes with no explanation. Only reached when
-            // midRange isn't empty either (the combined empty case is
-            // handled above), so this never appears alongside a fully
-            // empty screen.
+            // show a small inline note instead of silently skipping
+            // straight to "Around You".
             if (nearby.isNotEmpty)
               _buildGridSliver(context, nearby)
             else
@@ -1414,25 +1489,67 @@ class _HomePageState extends State<HomePage> {
               ),
               _buildGridSliver(context, midRange),
             ],
-            if (hasMore)
-              const SliverToBoxAdapter(
-                child: Padding(
-                  padding: EdgeInsets.symmetric(vertical: 16),
-                  child: Center(
-                    child: SizedBox(
-                      width: 22,
-                      height: 22,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: _kPrimaryDark,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
+            SliverToBoxAdapter(child: _buildFooter(context)),
           ],
         );
       },
+    );
+  }
+
+  /// Bottom-of-list state: spinner while loading more, retry row if a page
+  /// failed, end-of-list message once everything has been loaded.
+  Widget _buildFooter(BuildContext context) {
+    if (_feed.loadMoreError != null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              "Couldn't load more items",
+              style: TextStyle(
+                fontSize: _BP.fontSize(context, 13),
+                color: Colors.grey[600],
+              ),
+            ),
+            TextButton(
+              onPressed: _retryLoadMore,
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      );
+    }
+    if (_feed.isLoadingMore || _feed.hasMore) {
+      // hasMore && !loading: the next page is requested by the scroll
+      // listener / auto-load; keep a spinner so the bottom never looks
+      // like the end.
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 16),
+        child: Center(
+          child: SizedBox(
+            width: 22,
+            height: 22,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: _kPrimaryDark,
+            ),
+          ),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 24),
+      child: Center(
+        child: Text(
+          "You're all caught up",
+          style: TextStyle(
+            fontSize: _BP.fontSize(context, 13),
+            fontWeight: FontWeight.w500,
+            color: Colors.grey[500],
+          ),
+        ),
+      ),
     );
   }
 
@@ -1450,20 +1567,31 @@ class _HomePageState extends State<HomePage> {
       BuildContext context, {
         required String assetPath,
         required IconData fallbackIcon,
+        VoidCallback? onRetry,
       }) {
     return Padding(
       padding: const EdgeInsets.all(40),
       child: Center(
-        child: Image.asset(
-          assetPath,
-          width: 200,
-          height: 200,
-          fit: BoxFit.contain,
-          errorBuilder: (context, error, stackTrace) => Icon(
-            fallbackIcon,
-            size: 80,
-            color: Colors.grey[400],
-          ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Image.asset(
+              assetPath,
+              width: 200,
+              height: 200,
+              fit: BoxFit.contain,
+              errorBuilder: (context, error, stackTrace) => Icon(
+                fallbackIcon,
+                size: 80,
+                color: Colors.grey[400],
+              ),
+            ),
+            // Error state only: let the user retry without pull-to-refresh.
+            if (onRetry != null) ...[
+              const SizedBox(height: 12),
+              TextButton(onPressed: onRetry, child: const Text('Retry')),
+            ],
+          ],
         ),
       ),
     );
@@ -1523,7 +1651,7 @@ class _HomePageState extends State<HomePage> {
                 return _ProductCard(
                   key: ValueKey(doc.id),
                   doc: doc,
-                  favoriteIdsListenable: _favoriteIds,
+                  favoriteIdsListenable: _wishlist.favoriteIds,
                   distanceKm: distanceKm,
                 );
               },
@@ -2058,7 +2186,7 @@ class _ProductCard extends StatelessWidget {
           // folded into it.
           showDistanceWithLocation: false,
           onPressed: () => _openDetail(context, data),
-          onFavoriteToggle: () => _toggleWishlist(context, isFavorite),
+          onFavoriteToggle: () => _toggleWishlist(context),
         );
       },
     );
@@ -2076,34 +2204,17 @@ class _ProductCard extends StatelessWidget {
     );
   }
 
-  Future<void> _toggleWishlist(BuildContext context, bool isFavorite) async {
-    final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return;
-
-    final ref = FirebaseFirestore.instance
-        .collection('users')
-        .doc(user.uid)
-        .collection('wishlist')
-        .doc(doc.id);
-
-    try {
-      if (isFavorite) {
-        await ref.delete();
-      } else {
-        await ref.set({
-          'productId': doc.id,
-          'addedAt': FieldValue.serverTimestamp(),
-        });
-      }
-    } catch (e) {
-      if (kDebugMode) debugPrint('Wishlist toggle failed: $e');
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Could not update favorites. Try again.'),
-          ),
-        );
-      }
+  /// The heart flips instantly (optimistic update inside WishlistService);
+  /// if the Firestore write fails the service restores the previous state
+  /// and we just tell the user.
+  Future<void> _toggleWishlist(BuildContext context) async {
+    final ok = await WishlistService.instance.toggle(doc.id);
+    if (!ok && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not update favorites. Try again.'),
+        ),
+      );
     }
   }
 }

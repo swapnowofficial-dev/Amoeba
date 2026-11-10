@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../services/paged_feed.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 
@@ -184,6 +185,10 @@ class ChatService {
     });
   }
 
+  /// DEPRECATED for the chat list: this listens to EVERY chat the user has,
+  /// with no limit. Use [createChatFeed] (live newest 20 + cursor pages).
+  /// Kept only so any other caller keeps compiling.
+  @Deprecated('Use createChatFeed() — unbounded listener over all chats')
   Stream<QuerySnapshot> getUserChats() {
     final user = _auth.currentUser;
     if (user == null) {
@@ -199,6 +204,57 @@ class ChatService {
         .snapshots();
   }
 
+  // ── CHAT LIST PAGINATION ──────────────────────────────────────────────────
+  /// Chat-list feed: a REAL-TIME listener on only the newest [pageSize]
+  /// conversations (so new messages / reordering / ticks stay instant) plus
+  /// one-time `startAfterDocument` pages for older conversations.
+  ///
+  /// Same query as before, same ordering — only bounded:
+  ///   chats  where participants array-contains uid  orderBy timestamp DESC
+  /// (served by the existing composite index participants CONTAINS +
+  /// timestamp DESC).
+  ///
+  /// An older chat that receives a new message gets a fresh `timestamp`, so it
+  /// enters the live window and is merged in place (by chat id) — never
+  /// duplicated. The owner of the feed must call `dispose()`; that cancels
+  /// the one listener.
+  PagedFeed<QueryDocumentSnapshot<Map<String, dynamic>>> createChatFeed({
+    int pageSize = 20,
+  }) {
+    final uid = _auth.currentUser?.uid;
+
+    Query<Map<String, dynamic>> base() => _firestore
+        .collection('chats')
+        .where('participants', arrayContains: uid)
+        .orderBy('timestamp', descending: true);
+
+    return PagedFeed<QueryDocumentSnapshot<Map<String, dynamic>>>(
+      pageSize: pageSize,
+      idOf: (d) => d.id,
+      // A chat whose serverTimestamp hasn't resolved yet has a null
+      // `timestamp` locally — it was just written, so treat it as newest.
+      sortKeyOf: (d) {
+        final ts = d.data()['timestamp'];
+        return ts is Timestamp
+            ? ts.microsecondsSinceEpoch
+            : DateTime.now().microsecondsSinceEpoch;
+      },
+      openHead: (limit) {
+        // Not authenticated yet (or mid-logout): an empty window, not a crash.
+        if (uid == null) return Stream.value(const []);
+        return base().limit(limit).snapshots().map((s) => s.docs);
+      },
+      fetchAfter: (cursor, limit) async {
+        if (uid == null) return const [];
+        final snap = await base().startAfterDocument(cursor).limit(limit).get();
+        return snap.docs;
+      },
+    );
+  }
+
+  /// DEPRECATED for the chat list: one listener PER ROW that re-downloaded
+  /// every unseen message document. See [getUnseenCountOnce].
+  @Deprecated('Use getUnseenCountOnce() — per-row listener is read-heavy')
   Stream<int> getUnseenCount(String chatId, String userId) {
     return _firestore
         .collection('chats')
@@ -208,6 +264,27 @@ class ChatService {
         .where('status', isNotEqualTo: 'seen')
         .snapshots()
         .map((snap) => snap.docs.length);
+  }
+
+  /// Unread count for one chat via a server-side COUNT aggregation.
+  ///
+  /// Exactly the same filter as before (messages sent TO [userId] whose
+  /// status != 'seen'), so the number is identical — but it is billed as
+  /// 1 read per up to 1,000 matching index entries instead of 1 read per
+  /// unseen message, it opens no listener, and it uses the existing
+  /// (receiverId, status) messages index. Callers re-run it only when the
+  /// chat document changes (see ChatsPage), which is exactly when the count
+  /// can change.
+  Future<int> getUnseenCountOnce(String chatId, String userId) async {
+    final agg = await _firestore
+        .collection('chats')
+        .doc(chatId)
+        .collection('messages')
+        .where('receiverId', isEqualTo: userId)
+        .where('status', isNotEqualTo: 'seen')
+        .count()
+        .get();
+    return agg.count ?? 0;
   }
 
   /// Admin: counts messages NOT sent by admin that are unseen
@@ -436,13 +513,14 @@ class ChatService {
   ///       { "fieldPath": "status",    "order": "ASCENDING" },
   ///       { "fieldPath": "timestamp", "order": "DESCENDING" }
   ///     ] }
-  Stream<QuerySnapshot> getAllReports({String? statusFilter}) {
+  Stream<QuerySnapshot> getAllReports({String? statusFilter, int limit = 100}) {
     // where() MUST come before orderBy() when filtering on a different field.
     Query query = _firestore.collection('reports');
     if (statusFilter != null) {
       query = query.where('status', isEqualTo: statusFilter);
     }
-    return query.orderBy('timestamp', descending: true).snapshots();
+    // PERF: bounded moderation queue (was unbounded). Newest [limit] only.
+    return query.orderBy('timestamp', descending: true).limit(limit).snapshots();
   }
 
   /// Admin: update a report's status and optional note.

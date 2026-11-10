@@ -136,6 +136,7 @@ class _AdminBottomNavigationState extends State<AdminBottomNavigation> {
         child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
           stream: _notificationsCollection
               ?.where('read', isEqualTo: false)
+              .limit(100) // PERF: bounded session-long badge listener
               .snapshots(),
           builder: (context, snap) {
             final queriesCount = (snap.data?.docs ?? const [])

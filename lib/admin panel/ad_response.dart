@@ -86,7 +86,9 @@ class _AdResponsesPageState extends State<AdResponsesPage>
       q = q.where('status', isEqualTo: _selectedStatus);
     }
 
-    return q.orderBy('createdAt', descending: true);
+    // PERF: bounded moderation queue (was unbounded across ALL users' ads
+    // for admins). Newest 100 per status tab.
+    return q.orderBy('createdAt', descending: true).limit(100);
   }
 
   // ── Status helpers ────────────────────────────────────────────────────────

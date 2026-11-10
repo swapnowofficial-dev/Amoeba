@@ -91,6 +91,26 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   // happens, instead of only the Sent/Active tabs and a push notification
   // reflecting it.
   StreamSubscription<DocumentSnapshot>? _swapRequestSub;
+
+  // ── Streams created ONCE per screen ────────────────────────────────────────
+  // These were previously built inline inside _buildMessageList() /
+  // _buildPresenceText(), i.e. on EVERY rebuild of this screen (typing,
+  // recording timer, keyboard, …). A new Stream object makes StreamBuilder
+  // cancel its Firestore listener and open a fresh one each time. Holding
+  // them in late-final fields keeps exactly one subscription per stream for
+  // the lifetime of the open conversation (still fully real-time).
+  late final Stream<QuerySnapshot> _messagesStream =
+      _chatService.getMessages(widget.chatId);
+  late final Stream<DocumentSnapshot> _receiverDocStream = FirebaseFirestore
+      .instance
+      .collection('users')
+      .doc(widget.receiverId)
+      .snapshots();
+  late final Stream<DocumentSnapshot> _chatDocStream = FirebaseFirestore
+      .instance
+      .collection('chats')
+      .doc(widget.chatId)
+      .snapshots();
   String? _liveSwapStatus; // pending | accepted | completed | cancelled | declined
   String? _liveCancelReason; // 'item_unavailable' when auto-cancelled, else null
 
@@ -1841,7 +1861,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   Widget _buildPresenceText() {
     return StreamBuilder<DocumentSnapshot>(
-      stream: FirebaseFirestore.instance.collection('users').doc(widget.receiverId).snapshots(),
+      stream: _receiverDocStream,
       builder: (context, userSnap) {
         final online = userSnap.hasData && userSnap.data!.exists
             ? ((userSnap.data!.data() as Map<String, dynamic>)['online'] ?? false) as bool
@@ -1851,7 +1871,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             : null;
 
         return StreamBuilder<DocumentSnapshot>(
-          stream: FirebaseFirestore.instance.collection('chats').doc(widget.chatId).snapshots(),
+          stream: _chatDocStream,
           builder: (ctx, chatSnap) {
             if (chatSnap.hasError) return const SizedBox.shrink();
             bool isTyping = false;
@@ -1912,7 +1932,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   // ── Message list ──────────────────────────────────────────────────────────
   Widget _buildMessageList() {
     return StreamBuilder<QuerySnapshot>(
-      stream: _chatService.getMessages(widget.chatId),
+      stream: _messagesStream,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           WidgetsBinding.instance.addPostFrameCallback((_) {

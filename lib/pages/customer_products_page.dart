@@ -22,7 +22,7 @@ import 'product_detail_page.dart';
 // `MyProductsPage` minus the Edit/Delete actions, which don't make sense on
 // someone else's listings.
 // ─────────────────────────────────────────────────────────────────────────────
-class CustomerProductsPage extends StatelessWidget {
+class CustomerProductsPage extends StatefulWidget {
   final String userId;
   final String userName;
 
@@ -31,6 +31,37 @@ class CustomerProductsPage extends StatelessWidget {
     required this.userId,
     required this.userName,
   });
+
+  @override
+  State<CustomerProductsPage> createState() => _CustomerProductsPageState();
+}
+
+class _CustomerProductsPageState extends State<CustomerProductsPage> {
+  String get userId => widget.userId;
+  String get userName => widget.userName;
+
+  // The OTHER person's listings are browse-only data here (no edits from
+  // this screen), so they are read ONCE per visit — bounded by a limit —
+  // instead of via a live listener. The future is created in initState, not
+  // inside build(): the old inline `.snapshots()` call produced a brand-new
+  // stream (and a fresh billed listener) on every rebuild of this page.
+  static const int _maxListings = 60;
+  late Future<QuerySnapshot<Map<String, dynamic>>> _listingsFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _listingsFuture = _loadListings();
+  }
+
+  Future<QuerySnapshot<Map<String, dynamic>>> _loadListings() {
+    return FirebaseFirestore.instance
+        .collection('UserProductList')
+        .where('userId', isEqualTo: userId)
+        .orderBy('createdAt', descending: true)
+        .limit(_maxListings)
+        .get();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -76,15 +107,23 @@ class CustomerProductsPage extends StatelessWidget {
       // interactions with `orderBy` on a different field (it implicitly
       // requires the orderBy to be on the same field as the inequality), and
       // a single user's listing count is small enough that this is cheap.
-      body: StreamBuilder<QuerySnapshot>(
-        stream: FirebaseFirestore.instance
-            .collection('UserProductList')
-            .where('userId', isEqualTo: userId)
-            .orderBy('createdAt', descending: true)
-            .snapshots(),
+      body: FutureBuilder<QuerySnapshot<Map<String, dynamic>>>(
+        future: _listingsFuture,
         builder: (context, snapshot) {
           if (snapshot.hasError) {
-            return const Center(child: Text('Something went wrong'));
+            return Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('Something went wrong'),
+                  TextButton(
+                    onPressed: () =>
+                        setState(() => _listingsFuture = _loadListings()),
+                    child: const Text('Retry'),
+                  ),
+                ],
+              ),
+            );
           }
 
           if (!snapshot.hasData) {

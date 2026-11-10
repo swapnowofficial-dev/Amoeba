@@ -239,6 +239,8 @@ class _AdminHelpQueriesPageState extends State<AdminHelpQueriesPage> {
     if (_filter != null) {
       query = query.where('status', isEqualTo: _filter!.value);
     }
+    // PERF: bounded admin inbox (was unbounded). Newest 100 per filter.
+    query = query.limit(100);
 
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
       stream: query.snapshots(),

@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../chats/chatscreen.dart';
+import '../services/paged_feed.dart';
 
 // ─── Responsive Layout Helper ────────────────────────────────────────────────
 class _RL {
@@ -146,9 +147,91 @@ class _ChatsPageState extends State<ChatsPage> {
   final ChatService _chatService = ChatService();
   String get _currentUserId => FirebaseAuth.instance.currentUser?.uid ?? '';
 
-  // ── Cache: avoid re-fetching user docs on every outer stream emit ──────────
-  // Maps receiverId → snapshot so rebuilds don't hit Firestore again.
-  final Map<String, DocumentSnapshot> _userCache = {};
+  // ── Paged chat feed ────────────────────────────────────────────────────────
+  // OLD: one listener over EVERY chat the user has (no limit), re-created on
+  // each rebuild because getUserChats() was called inside build().
+  // NEW: a live listener on the newest 20 chats + one-time startAfterDocument
+  // pages for older ones. Created ONCE here and disposed in dispose().
+  late final PagedFeed<QueryDocumentSnapshot<Map<String, dynamic>>> _feed;
+  final ScrollController _scroll = ScrollController();
+
+  // ── Chat partners (name / photo / online / banned) ────────────────────────
+  // OLD: one live users/{uid} listener PER ROW (every presence flip of every
+  // partner was a billed read while this page was open).
+  // NEW: partner profiles are fetched in batches (whereIn documentId) and
+  // cached; entries older than _partnerTtl are refreshed in the background
+  // when the list changes, and on pull-to-refresh. The open ChatScreen keeps
+  // its own live presence for the conversation you're actually in.
+  static const Duration _partnerTtl = Duration(minutes: 5);
+  final Map<String, _Partner> _partners = {};
+  final Set<String> _partnersInFlight = {};
+
+  // ── Unread counts ─────────────────────────────────────────────────────────
+  // chatId → unseen count, and the "signature" of the chat doc the count was
+  // computed for. A count can only change when the chat doc changes (new
+  // message → timestamp/lastSenderId, read → lastStatus), so we re-count only
+  // when the signature changes — no per-row listeners.
+  final Map<String, int> _unseen = {};
+  final Map<String, String> _unseenSig = {};
+  bool _syncingUnseen = false;
+  bool _syncUnseenAgain = false;
+
+  List<QueryDocumentSnapshot<Map<String, dynamic>>>? _lastItemsRef;
+
+  @override
+  void initState() {
+    super.initState();
+    _feed = _chatService.createChatFeed()
+      ..addListener(_onFeedChanged)
+      ..start();
+    _scroll.addListener(_onScroll);
+  }
+
+  @override
+  void dispose() {
+    _scroll
+      ..removeListener(_onScroll)
+      ..dispose();
+    _feed
+      ..removeListener(_onFeedChanged)
+      ..dispose(); // cancels the live listener
+    super.dispose();
+  }
+
+  void _onFeedChanged() {
+    if (!mounted) return;
+    final items = _feed.items;
+    if (identical(items, _lastItemsRef)) return; // only loading flags changed
+    _lastItemsRef = items;
+    _prefetchPartners(items);
+    _syncUnseen();
+    // Short list (e.g. several chats hidden) with more pages → keep filling.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      if (_scroll.position.maxScrollExtent <= 0 &&
+          _feed.hasMore &&
+          _feed.loadMoreError == null) {
+        _feed.loadMore();
+      }
+    });
+  }
+
+  void _onScroll() {
+    if (!_scroll.hasClients) return;
+    // PagedFeed ignores calls while a request runs / nothing is left. Skip
+    // while an error is showing so a bad network isn't hammered per tick —
+    // the footer's Retry button is the way out.
+    if (_scroll.position.pixels >= _scroll.position.maxScrollExtent - 300 &&
+        _feed.loadMoreError == null) {
+      _feed.loadMore();
+    }
+  }
+
+  Future<void> _handleRefresh() async {
+    _partners.clear();
+    _unseenSig.clear();
+    await _feed.refresh();
+  }
 
   // ── Helpers ────────────────────────────────────────────────────────────────
   String _formatTime(Timestamp? timestamp) {
@@ -209,61 +292,142 @@ class _ChatsPageState extends State<ChatsPage> {
     );
   }
 
-  // ── FIX 5 & 1: single stream with async user-data resolution ──────────────
-  // Instead of nesting 2 StreamBuilders per row, we resolve user docs with a
-  // cached Future so Firestore is only hit once per user per session.
-  Future<DocumentSnapshot> _getUserDoc(String uid) async {
-    if (_userCache.containsKey(uid)) return _userCache[uid]!;
-    final snap = await FirebaseFirestore.instance
-        .collection('users')
-        .doc(uid)
-        .get();
-    _userCache[uid] = snap;
-    return snap;
+  // ── Partner profile batching ──────────────────────────────────────────────
+  String? _receiverIdOf(Map<String, dynamic> chatData) {
+    final raw = chatData['participants'];
+    if (raw is! List) return null;
+    for (final id in raw) {
+      if (id is String && id.isNotEmpty && id != _currentUserId) return id;
+    }
+    return null;
   }
 
-  // ── FIX 6: listen for user doc changes (online status, ban) efficiently ───
-  // Returns a stream of just the fields we care about without re-creating the
-  // entire page stream.
-  Stream<DocumentSnapshot> _userStream(String uid) =>
-      FirebaseFirestore.instance.collection('users').doc(uid).snapshots();
+  Future<void> _prefetchPartners(
+      List<QueryDocumentSnapshot<Map<String, dynamic>>> items) async {
+    final now = DateTime.now();
+    final need = <String>{};
+    for (final d in items) {
+      final id = _receiverIdOf(d.data());
+      if (id == null || _partnersInFlight.contains(id)) continue;
+      final cached = _partners[id];
+      if (cached == null || now.difference(cached.fetchedAt) > _partnerTtl) {
+        need.add(id);
+      }
+    }
+    if (need.isEmpty) return;
+    _partnersInFlight.addAll(need);
 
-  // ── Build ──────────────────────────────────────────────────────────────────
-  @override
-  Widget build(BuildContext context) {
-    final rl = _RL(MediaQuery.of(context).size.width);
+    final ids = need.toList();
+    try {
+      // whereIn(documentId) accepts up to 30 ids → 1 round trip per 30
+      // partners. Billing is still 1 read per profile, but never per rebuild.
+      for (var i = 0; i < ids.length; i += 30) {
+        final chunk = ids.sublist(i, i + 30 > ids.length ? ids.length : i + 30);
+        final snap = await FirebaseFirestore.instance
+            .collection('users')
+            .where(FieldPath.documentId, whereIn: chunk)
+            .get();
+        final found = <String>{};
+        for (final u in snap.docs) {
+          found.add(u.id);
+          _partners[u.id] = _Partner.fromData(u.data());
+        }
+        // Profile no longer exists → remembered as missing (row stays hidden,
+        // exactly like the old `!userSnap.data!.exists` branch).
+        for (final id in chunk) {
+          if (!found.contains(id)) _partners[id] = _Partner.missing();
+        }
+      }
+    } catch (e) {
+      // Rows fall back to a neutral label instead of vanishing; the entry is
+      // already "stale", so the next list change / refresh retries.
+      debugPrint('Chat partner fetch failed: $e');
+      for (final id in need) {
+        _partners.putIfAbsent(id, _Partner.unavailable);
+      }
+    } finally {
+      _partnersInFlight.removeAll(need);
+      if (mounted) setState(() {});
+    }
+  }
 
-    return Scaffold(
-      backgroundColor: const Color(0xFFFFFFFF),
-      appBar: AppBar(
-        scrolledUnderElevation: 0,
-        backgroundColor: Colors.white,
-        surfaceTintColor: Colors.white,
-        elevation: 0,
-        centerTitle: true,
-        title: const Text(
-          'Chats',
-          style: TextStyle(
-              color: Colors.black,
-              fontSize: 18,
-              fontWeight: FontWeight.w600),
-        ),
-        bottom: const PreferredSize(
-          preferredSize: Size.fromHeight(1),
-          child: Divider(height: 1, thickness: 1, color: Color(0xFFF0ECFF)),
+  // ── Unread-count syncing ──────────────────────────────────────────────────
+  String _signature(Map<String, dynamic> d) {
+    final ts = d['timestamp'];
+    final micros = ts is Timestamp ? ts.microsecondsSinceEpoch : 0;
+    return '$micros|${d['lastStatus']}|${d['lastSenderId']}';
+  }
+
+  Future<void> _syncUnseen() async {
+    if (_syncingUnseen) {
+      _syncUnseenAgain = true;
+      return;
+    }
+    _syncingUnseen = true;
+    try {
+      do {
+        _syncUnseenAgain = false;
+        final uid = _currentUserId;
+        if (uid.isEmpty) break;
+
+        final stale = <String, String>{};
+        for (final d in _feed.items) {
+          final sig = _signature(d.data());
+          if (_unseenSig[d.id] != sig) stale[d.id] = sig;
+        }
+        if (stale.isEmpty) break;
+
+        final results = await Future.wait(stale.entries.map((e) async {
+          try {
+            final n = await _chatService.getUnseenCountOnce(e.key, uid);
+            return MapEntry(e.key, (n, e.value));
+          } catch (_) {
+            // Chat deleted / permission lost / offline → leave the signature
+            // unset so a later change retries. Never crash the list.
+            return null;
+          }
+        }));
+        if (!mounted) return;
+        setState(() {
+          for (final r in results) {
+            if (r == null) continue;
+            _unseen[r.key] = r.value.$1;
+            _unseenSig[r.key] = r.value.$2;
+          }
+        });
+      } while (_syncUnseenAgain);
+    } finally {
+      _syncingUnseen = false;
+    }
+  }
+
+  /// Opens a conversation and re-counts its unread messages on return —
+  /// required for older (non-live) pages, whose chat doc isn't being listened
+  /// to, so nothing else would tell us the messages were just read.
+  Future<void> _openChat({
+    required String chatId,
+    required String receiverId,
+    required String receiverName,
+    required String receiverImage,
+  }) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ChatScreen(
+          chatId: chatId,
+          receiverId: receiverId,
+          receiverName: receiverName,
+          receiverImage: receiverImage,
         ),
       ),
-      body: StreamBuilder<QuerySnapshot>(
-        stream: _chatService.getUserChats(),
-        builder: (context, snapshot) {
-          if (!snapshot.hasData) {
-            return const Center(child: CustomLoader());
-          }
+    );
+    if (!mounted) return;
+    _unseenSig.remove(chatId);
+    _syncUnseen();
+  }
 
-          final chats = snapshot.data!.docs;
-
-          if (chats.isEmpty) {
-            return Center(
+  Widget _buildEmptyState(_RL rl) {
+    return Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -325,92 +489,201 @@ class _ChatsPageState extends State<ChatsPage> {
                 ],
               ),
             );
+  }
+
+  // ── Build ──────────────────────────────────────────────────────────────────
+  @override
+  Widget build(BuildContext context) {
+    final rl = _RL(MediaQuery.of(context).size.width);
+
+    return Scaffold(
+      backgroundColor: const Color(0xFFFFFFFF),
+      appBar: AppBar(
+        scrolledUnderElevation: 0,
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.white,
+        elevation: 0,
+        centerTitle: true,
+        title: const Text(
+          'Chats',
+          style: TextStyle(
+              color: Colors.black,
+              fontSize: 18,
+              fontWeight: FontWeight.w600),
+        ),
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1, thickness: 1, color: Color(0xFFF0ECFF)),
+        ),
+      ),
+      body: ListenableBuilder(
+        listenable: _feed,
+        builder: (context, _) {
+          // First load failed and nothing to show → error + retry.
+          if (_feed.error != null && _feed.items.isEmpty) {
+            return Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.error_outline, size: 48, color: Colors.grey[400]),
+                  const SizedBox(height: 12),
+                  Text("Couldn't load your chats",
+                      style: TextStyle(color: Colors.grey[600])),
+                  TextButton(onPressed: _feed.retry, child: const Text('Retry')),
+                ],
+              ),
+            );
           }
 
-          return ListView.builder(
-            padding: rl.listPadding,
-            itemCount: chats.length,
-            itemBuilder: (context, index) {
-              final chat     = chats[index];
-              final chatData = chat.data() as Map<String, dynamic>;
-              final participants =
-              List<String>.from(chatData['participants'] ?? []);
+          if (_feed.isInitialLoading) {
+            return const Center(child: CustomLoader());
+          }
 
-              // FIX 3: guard against malformed participants list
-              final receiverId = participants.firstWhere(
-                    (id) => id != _currentUserId,
-                orElse: () => '',
-              );
-              if (receiverId.isEmpty) return const SizedBox.shrink();
+          final chats = _feed.items;
 
-              final lastMessage  = (chatData['lastMessage'] ?? '') as String;
-              final lastTs       = chatData['timestamp'] as Timestamp?;
-              final lastSenderId = (chatData['lastSenderId'] ?? '') as String;
-              final lastStatus   = (chatData['lastStatus']   ?? 'sent') as String;
-              final isMine       = lastSenderId == _currentUserId;
-              final intentRaw    = chatData['intent'];
-              final intent       = intentRaw is Map
-                  ? Map<String, dynamic>.from(intentRaw)
-                  : null;
+          if (chats.isEmpty) {
+            return _buildEmptyState(rl);
+          }
 
-              // FIX 1 & 2: use a single StreamBuilder on the user doc only.
-              // The unseen count is a lightweight query merged inside the same
-              // stream via a combined approach — avoids triple-nesting.
-              return StreamBuilder<DocumentSnapshot>(
-                stream: _userStream(receiverId),
-                builder: (context, userSnap) {
-                  // Cache the latest user doc for future outer-stream rebuilds
-                  if (userSnap.hasData && userSnap.data!.exists) {
-                    _userCache[receiverId] = userSnap.data!;
+          final showFooter = _feed.isLoadingMore || _feed.loadMoreError != null;
+
+          return RefreshIndicator(
+            onRefresh: _handleRefresh,
+            color: const Color(0xFF4A148C),
+            child: ListView.builder(
+              controller: _scroll,
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: rl.listPadding,
+              itemCount: chats.length + (showFooter ? 1 : 0),
+              itemBuilder: (context, index) {
+                if (index >= chats.length) {
+                  // Footer: spinner while an older page loads, retry if it failed.
+                  if (_feed.loadMoreError != null) {
+                    return Center(
+                      child: TextButton(
+                        onPressed: _feed.loadMore,
+                        child: const Text("Couldn't load more · Retry"),
+                      ),
+                    );
                   }
-
-                  if (!userSnap.hasData || !userSnap.data!.exists) {
-                    return const SizedBox.shrink();
-                  }
-
-                  final userData     = userSnap.data!.data() as Map<String, dynamic>;
-                  final name         = (userData['name']         ?? 'Unknown') as String;
-                  final profileImage = (userData['profileImage'] ?? '') as String;
-                  final online       = (userData['online']       ?? false)     as bool;
-
-                  // FIX 6: hide banned users from the chat list
-                  final banned = (userData['banned'] ?? false) as bool;
-                  if (banned) return const SizedBox.shrink();
-
-                  return StreamBuilder<int>(
-                    stream: _chatService.getUnseenCount(chat.id, _currentUserId),
-                    builder: (context, countSnap) {
-                      final unseen   = countSnap.data ?? 0;
-                      final hasUnread = unseen > 0;
-                      final badge    = _intentBadge(intent, rl);
-
-                      return _ChatTile(
-                        rl:            rl,
-                        chatId:        chat.id,
-                        receiverId:    receiverId,
-                        receiverName:  name,
-                        profileImage:  profileImage,
-                        online:        online,
-                        lastMessage:   lastMessage,
-                        lastTimestamp: lastTs,
-                        isMine:        isMine,
-                        lastStatus:    lastStatus,
-                        hasUnread:     hasUnread,
-                        unseenCount:   unseen,
-                        badge:         badge,
-                        tick:          _buildTick(lastStatus, rl.tickSize),
-                        formattedTime: _formatTime(lastTs),
-                      );
-                    },
+                  return const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 16),
+                    child: Center(
+                      child: SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    ),
                   );
-                },
-              );
-            },
+                }
+
+                final chat = chats[index];
+                final chatData = chat.data();
+
+                // FIX 3: guard against malformed participants list
+                final receiverId = _receiverIdOf(chatData);
+                if (receiverId == null) return const SizedBox.shrink();
+
+                // Partner profile not loaded yet → hold the row (same as the
+                // old "no user snapshot yet" behaviour); a missing or banned
+                // profile hides the row (FIX 6, unchanged).
+                final partner = _partners[receiverId];
+                if (partner == null) return const SizedBox.shrink();
+                if (!partner.exists || partner.banned) {
+                  return const SizedBox.shrink();
+                }
+
+                final lastMessage = (chatData['lastMessage'] ?? '') as String;
+                final lastTs = chatData['timestamp'] as Timestamp?;
+                final lastSenderId = (chatData['lastSenderId'] ?? '') as String;
+                final lastStatus = (chatData['lastStatus'] ?? 'sent') as String;
+                final isMine = lastSenderId == _currentUserId;
+                final intentRaw = chatData['intent'];
+                final intent = intentRaw is Map
+                    ? Map<String, dynamic>.from(intentRaw)
+                    : null;
+
+                final unseen = _unseen[chat.id] ?? 0;
+
+                return _ChatTile(
+                  key: ValueKey(chat.id),
+                  rl: rl,
+                  chatId: chat.id,
+                  receiverId: receiverId,
+                  receiverName: partner.name,
+                  profileImage: partner.profileImage,
+                  online: partner.online,
+                  lastMessage: lastMessage,
+                  lastTimestamp: lastTs,
+                  isMine: isMine,
+                  lastStatus: lastStatus,
+                  hasUnread: unseen > 0,
+                  unseenCount: unseen,
+                  badge: _intentBadge(intent, rl),
+                  tick: _buildTick(lastStatus, rl.tickSize),
+                  formattedTime: _formatTime(lastTs),
+                  onOpen: () => _openChat(
+                    chatId: chat.id,
+                    receiverId: receiverId,
+                    receiverName: partner.name,
+                    receiverImage: partner.profileImage,
+                  ),
+                );
+              },
+            ),
           );
         },
       ),
     );
   }
+}
+
+// ─── Cached chat-partner profile ──────────────────────────────────────────────
+class _Partner {
+  final bool exists;
+  final String name;
+  final String profileImage;
+  final bool online;
+  final bool banned;
+  final DateTime fetchedAt;
+
+  _Partner({
+    required this.exists,
+    required this.name,
+    required this.profileImage,
+    required this.online,
+    required this.banned,
+    DateTime? fetchedAt,
+  }) : fetchedAt = fetchedAt ?? DateTime.now();
+
+  factory _Partner.fromData(Map<String, dynamic> d) => _Partner(
+        exists: true,
+        name: (d['name'] ?? 'Unknown') as String,
+        profileImage: (d['profileImage'] ?? '') as String,
+        online: (d['online'] ?? false) as bool,
+        banned: (d['banned'] ?? false) as bool,
+      );
+
+  /// Profile fetch failed (offline / transient error): show the chat with a
+  /// neutral label rather than hiding it. Dated at the epoch so it counts as
+  /// stale and is retried on the very next list change or refresh.
+  factory _Partner.unavailable() => _Partner(
+        exists: true,
+        name: 'Chat',
+        profileImage: '',
+        online: false,
+        banned: false,
+        fetchedAt: DateTime.fromMillisecondsSinceEpoch(0),
+      );
+
+  factory _Partner.missing() => _Partner(
+        exists: false,
+        name: '',
+        profileImage: '',
+        online: false,
+        banned: false,
+      );
 }
 
 // ─── Chat Tile (extracted widget = avoids anonymous closure rebuilds) ─────────
@@ -432,8 +705,10 @@ class _ChatTile extends StatelessWidget {
   final Widget? badge;
   final Widget  tick;
   final String  formattedTime;
+  final VoidCallback onOpen;
 
   const _ChatTile({
+    super.key,
     required this.rl,
     required this.chatId,
     required this.receiverId,
@@ -449,22 +724,13 @@ class _ChatTile extends StatelessWidget {
     required this.badge,
     required this.tick,
     required this.formattedTime,
+    required this.onOpen,
   });
 
   @override
   Widget build(BuildContext context) {
     return GestureDetector(
-      onTap: () => Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => ChatScreen(
-            chatId:        chatId,
-            receiverId:    receiverId,
-            receiverName:  receiverName,
-            receiverImage: profileImage,
-          ),
-        ),
-      ),
+      onTap: onOpen,
       child: Container(
         margin: EdgeInsets.only(bottom: rl.cardMarginBottom),
         padding: rl.cardPadding,

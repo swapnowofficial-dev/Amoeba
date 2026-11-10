@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -34,8 +33,13 @@ class _PaymentsDetailsState extends State<PaymentsDetails> {
   static const Color _brand = Color(0xFF5800B3);
   static const Color _title = Color(0xFF0D1B4B);
 
-  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _registrationSub;
-  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _listingSub;
+  // PAYMENT HISTORY IS HISTORICAL DATA — it only changes when a payment
+  // completes (server-side, via Cloud Functions), never while this screen is
+  // being read. So it is fetched ONCE per visit with a bounded query instead
+  // of holding two real-time listeners open (every document was billed on
+  // open AND again on any later change, for as long as the screen stayed
+  // mounted). Re-opening the screen always loads fresh server data.
+  static const int _historyLimit = 100;
 
   List<_PaymentEntry>? _registrationEntries; // null = still loading
   List<_PaymentEntry>? _listingEntries;
@@ -48,65 +52,55 @@ class _PaymentsDetailsState extends State<PaymentsDetails> {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return;
 
-    _registrationSub = FirebaseFirestore.instance
-        .collection('payments')
-        .where('userId', isEqualTo: user.uid)
-        .orderBy('timestamp', descending: true)
-        .snapshots()
-        .listen(
-          (snap) {
-        if (!mounted) return;
-        setState(() {
-          _registrationError = null;
-          _registrationEntries = snap.docs
-              .map((d) => _PaymentEntry(
-            source: _PaymentSource.registration,
-            data: d.data(),
-            timestamp: _tsOf(d.data()['timestamp']),
-          ))
-              .toList();
-        });
-      },
-      onError: (e) {
-        if (!mounted) return;
-        setState(() => _registrationError = e.toString());
-      },
+    _loadHistory(
+      collection: 'payments',
+      uid: user.uid,
+      source: _PaymentSource.registration,
+      onData: (entries) => _registrationEntries = entries,
+      onError: (e) => _registrationError = e,
     );
+    _loadHistory(
+      collection: 'listingPayments',
+      uid: user.uid,
+      source: _PaymentSource.listing,
+      onData: (entries) => _listingEntries = entries,
+      onError: (e) => _listingError = e,
+    );
+  }
 
-    _listingSub = FirebaseFirestore.instance
-        .collection('listingPayments')
-        .where('userId', isEqualTo: user.uid)
-        .orderBy('timestamp', descending: true)
-        .snapshots()
-        .listen(
-          (snap) {
-        if (!mounted) return;
-        setState(() {
-          _listingError = null;
-          _listingEntries = snap.docs
-              .map((d) => _PaymentEntry(
-            source: _PaymentSource.listing,
-            data: d.data(),
-            timestamp: _tsOf(d.data()['timestamp']),
-          ))
-              .toList();
-        });
-      },
-      onError: (e) {
-        if (!mounted) return;
-        setState(() => _listingError = e.toString());
-      },
-    );
+  Future<void> _loadHistory({
+    required String collection,
+    required String uid,
+    required _PaymentSource source,
+    required void Function(List<_PaymentEntry>) onData,
+    required void Function(String) onError,
+  }) async {
+    try {
+      // Same query + ordering as before (existing composite index
+      // userId ASC + timestamp DESC), now bounded.
+      final snap = await FirebaseFirestore.instance
+          .collection(collection)
+          .where('userId', isEqualTo: uid)
+          .orderBy('timestamp', descending: true)
+          .limit(_historyLimit)
+          .get();
+      if (!mounted) return;
+      setState(() {
+        onData(snap.docs
+            .map((d) => _PaymentEntry(
+                  source: source,
+                  data: d.data(),
+                  timestamp: _tsOf(d.data()['timestamp']),
+                ))
+            .toList());
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => onError(e.toString()));
+    }
   }
 
   static DateTime? _tsOf(dynamic ts) => ts is Timestamp ? ts.toDate() : null;
-
-  @override
-  void dispose() {
-    _registrationSub?.cancel();
-    _listingSub?.cancel();
-    super.dispose();
-  }
 
   @override
   Widget build(BuildContext context) {

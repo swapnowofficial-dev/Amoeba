@@ -263,6 +263,9 @@ class SwapRequestService {
         .where('toUserId', isEqualTo: uid)
         .where('status', isEqualTo: 'pending')
         .orderBy('createdAt', descending: true)
+        // PERF: bounded. Live (a new request / a status flip must show up
+        // instantly), but never an unbounded result set.
+        .limit(50)
         .snapshots();
   }
 
@@ -273,6 +276,8 @@ class SwapRequestService {
         .collection('swapRequests')
         .where('fromUserId', isEqualTo: uid)
         .orderBy('createdAt', descending: true)
+        // PERF: bounded (most recent 100). Status changes stay live.
+        .limit(100)
         .snapshots();
   }
 
@@ -289,6 +294,8 @@ class SwapRequestService {
         .where('participants', arrayContains: uid)
         .where('status', isEqualTo: 'accepted')
         .orderBy('respondedAt', descending: true)
+        // PERF: bounded; a user realistically has few simultaneous swaps.
+        .limit(50)
         .snapshots();
   }
 
@@ -313,6 +320,9 @@ class SwapRequestService {
         .collection('exchangeHistory')
         .where('participants', arrayContains: uid)
         .orderBy('completedAt', descending: true)
+        // PERF: completed/cancelled history is static — bounded to the most
+        // recent 100 (add startAfterDocument paging if users exceed this).
+        .limit(100)
         .snapshots();
   }
 

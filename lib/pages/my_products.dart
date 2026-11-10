@@ -245,6 +245,9 @@ class MyProductsPage extends StatelessWidget {
             .collection('UserProductList')
             .where('userId', isEqualTo: user!.uid)
             .orderBy('createdAt', descending: true)
+            // PERF: bounded (was unbounded). Stays live so edits / a swap
+            // flipping a listing to 'exchanged' show immediately.
+            .limit(100)
             .snapshots(),
         builder: (context, AsyncSnapshot<QuerySnapshot> snapshot) {
           if (snapshot.hasError) {

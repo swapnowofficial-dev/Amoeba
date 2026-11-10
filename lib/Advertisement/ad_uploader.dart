@@ -797,6 +797,7 @@ class _AdvertisementPageState extends State<AdvertisementPage> {
       stream: FirebaseFirestore.instance
           .collection('ads')
           .orderBy('createdAt', descending: true)
+          .limit(50) // PERF: bounded admin list (was unbounded)
           .snapshots(),
       builder: (context, snapshot) {
         if (snapshot.hasError) {

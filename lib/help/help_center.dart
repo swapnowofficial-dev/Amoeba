@@ -623,6 +623,7 @@ class _HelpCenterPageState extends State<HelpCenterPage> {
         .collection('help_queries')
         .where('userId', isEqualTo: uid)
         .orderBy('createdAt', descending: true)
+        .limit(50) // PERF: bounded; admin replies/status still update live
         .snapshots();
 
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(

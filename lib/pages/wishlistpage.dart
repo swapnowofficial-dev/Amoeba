@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import '../user_product/model/user_product_listing.dart';
 import '../user_product/product_lists.dart';
+import '../services/wishlist_service.dart';
 
 // ---------------------------------------------------------------------------
 // WishlistPage – converted to StatefulWidget for safe context usage and
@@ -26,8 +27,20 @@ class _WishlistPageState extends State<WishlistPage> {
   // Cached reference so we never call currentUser! in build-time callbacks
   late final String _uid;
 
-  // Track in-flight remove operations to prevent double-taps
-  final Set<String> _removingIds = {};
+  // Shared, app-wide wishlist state (ONE Firestore listener for Home +
+  // this page). Favourite ids arrive newest-saved-first.
+  final WishlistService _wishlist = WishlistService.instance;
+
+  // Product docs for the wishlisted ids, cached for the life of this page.
+  // OLD: every wishlist snapshot — and, because the stream was a getter
+  // evaluated inside build(), every setState — re-subscribed and re-read
+  // EVERY wishlisted product. NEW: a product is read once; later changes to
+  // the wishlist only read ids we haven't fetched yet.
+  // Value null = confirmed missing (product deleted) → silently skipped,
+  // exactly like the old `!productSnap.exists` branch.
+  final Map<String, Map<String, dynamic>?> _products = {};
+  final Set<String> _fetching = {};
+  bool _fetchFailed = false;
 
   // Current user's own coordinates — fetched once so every card in the
   // grid can show "distance to this listing's owner" without each item
@@ -40,7 +53,17 @@ class _WishlistPageState extends State<WishlistPage> {
     super.initState();
     // FIX: obtain uid once; avoids repeated nullable-bang inside callbacks
     _uid = _auth.currentUser!.uid;
+    _wishlist.acquire();
+    _wishlist.favoriteIds.addListener(_onIdsChanged);
+    _onIdsChanged(); // ids may already be loaded (opened from Home)
     _loadMyLocation();
+  }
+
+  @override
+  void dispose() {
+    _wishlist.favoriteIds.removeListener(_onIdsChanged);
+    _wishlist.release();
+    super.dispose();
   }
 
   Future<void> _loadMyLocation() async {
@@ -74,84 +97,57 @@ class _WishlistPageState extends State<WishlistPage> {
         1000;
   }
 
-  // ── Stream ────────────────────────────────────────────────────────────────
-  /// Streams the user's wishlist.
-  ///
-  /// PERFORMANCE: Uses a single [asyncMap] instead of nested snapshots.
-  /// Firestore reads are parallelised with [Future.wait] (N reads at once
-  /// instead of N sequential awaits), reducing latency by up to N-1 RTTs.
-  ///
-  /// RELIABILITY: Skips documents whose [productId] field is absent/null,
-  /// and silently drops products that no longer exist in [UserProductList].
-  Stream<List<Map<String, dynamic>>> get _wishlistStream {
-    return _db
-        .collection('users')
-        .doc(_uid)
-        .collection('wishlist')
-        .snapshots()
-        .asyncMap((userSnap) async {
-      if (userSnap.docs.isEmpty) return <Map<String, dynamic>>[];
-
-      // PERFORMANCE: parallel fetch instead of sequential await
-      final futures = userSnap.docs.map((doc) async {
-        final productId = doc.data()['productId'] as String?;
-        if (productId == null || productId.isEmpty) return null;
-
-        final productSnap =
-        await _db.collection('UserProductList').doc(productId).get();
-        if (!productSnap.exists) return null;
-
-        return <String, dynamic>{
-          'type': 'user',
-          'id': productId,
-          'data': productSnap.data(),
-        };
-      });
-
-      final results = await Future.wait(futures);
-
-      // Remove nulls (deleted or malformed products)
-      final tempList = results.whereType<Map<String, dynamic>>().toList();
-
-      // Sort newest-first by product timestamp
-      tempList.sort((a, b) {
-        final aTime = a['data']?['timestamp'] as Timestamp?;
-        final bTime = b['data']?['timestamp'] as Timestamp?;
-        if (aTime == null || bTime == null) return 0;
-        return bTime.compareTo(aTime);
-      });
-
-      return tempList;
-    });
-  }
-
-  // ── Actions ───────────────────────────────────────────────────────────────
-  /// Removes [item] from the wishlist, guarded against double-taps and
-  /// stale-context crashes.
-  Future<void> _removeFromWishlist(Map<String, dynamic> item) async {
-    final id = item['id'] as String;
-
-    // RELIABILITY: prevent concurrent removes for the same item
-    if (_removingIds.contains(id)) return;
-    if (!mounted) return;
-    setState(() => _removingIds.add(id));
+  // ── Product loading ───────────────────────────────────────────────────────
+  /// Fetches only the wishlisted products we don't have yet, up to 30 per
+  /// query (`whereIn` on document id). Safe to call repeatedly.
+  Future<void> _onIdsChanged() async {
+    final missing = _wishlist.favoriteIds.value
+        .where((id) => !_products.containsKey(id) && !_fetching.contains(id))
+        .toList();
+    if (missing.isEmpty) return;
+    _fetching.addAll(missing);
+    if (mounted) setState(() => _fetchFailed = false);
 
     try {
-      await _db
-          .collection('users')
-          .doc(_uid)
-          .collection('wishlist')
-          .doc(id)
-          .delete();
-
-      // SECURITY / RELIABILITY: only show snackbar if still mounted
-      if (!mounted) return;
-      _showRemovedSnack();
-    } catch (e) {
-      if (!mounted) return;
-      _showErrorSnack();
+      for (var i = 0; i < missing.length; i += 30) {
+        final chunk =
+            missing.sublist(i, i + 30 > missing.length ? missing.length : i + 30);
+        final snap = await _db
+            .collection('UserProductList')
+            .where(FieldPath.documentId, whereIn: chunk)
+            .get();
+        final found = <String>{};
+        for (final d in snap.docs) {
+          found.add(d.id);
+          _products[d.id] = d.data();
+        }
+        for (final id in chunk) {
+          if (!found.contains(id)) _products[id] = null; // deleted product
+        }
+      }
+    } catch (_) {
+      _fetchFailed = true;
     } finally {
-      if (mounted) setState(() => _removingIds.remove(id));
+      _fetching.removeAll(missing);
+      if (mounted) setState(() {});
+    }
+  }
+
+  /// Retry after a failed product fetch.
+  void _retryFetch() => _onIdsChanged();
+
+  // ── Actions ───────────────────────────────────────────────────────────────
+  /// Removes the item. The card disappears immediately (optimistic update in
+  /// WishlistService); if the write fails the service restores it and we show
+  /// the error. Double-taps are ignored inside the service.
+  Future<void> _removeFromWishlist(Map<String, dynamic> item) async {
+    final id = item['id'] as String;
+    final ok = await _wishlist.toggle(id);
+    if (!mounted) return;
+    if (ok) {
+      _showRemovedSnack();
+    } else {
+      _showErrorSnack();
     }
   }
 
@@ -308,7 +304,7 @@ class _WishlistPageState extends State<WishlistPage> {
     );
   }
 
-  Widget _buildErrorState() {
+  Widget _buildErrorState({VoidCallback? onRetry}) {
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -324,6 +320,8 @@ class _WishlistPageState extends State<WishlistPage> {
               fontWeight: FontWeight.w500,
             ),
           ),
+          if (onRetry != null)
+            TextButton(onPressed: onRetry, child: const Text('Retry')),
         ],
       ),
     );
@@ -367,21 +365,48 @@ class _WishlistPageState extends State<WishlistPage> {
           onPressed: () => Navigator.pop(context),
         ),
       ),
-      body: StreamBuilder<List<Map<String, dynamic>>>(
-        stream: _wishlistStream,
-        builder: (context, snapshot) {
-          // RELIABILITY: explicit error state
-          if (snapshot.hasError) return _buildErrorState();
+      body: ListenableBuilder(
+        listenable: Listenable.merge(
+            [_wishlist.favoriteIds, _wishlist.isReady, _wishlist.hasError]),
+        builder: (context, _) {
+          final ids = _wishlist.favoriteIds.value;
 
-          if (snapshot.connectionState == ConnectionState.waiting) {
+          // The shared wishlist listener failed and we have nothing to show.
+          if (_wishlist.hasError.value && ids.isEmpty) {
+            return _buildErrorState(onRetry: _wishlist.retry);
+          }
+
+          // Waiting for the first wishlist snapshot.
+          if (!_wishlist.isReady.value && ids.isEmpty) {
             return const Center(
               child: CircularProgressIndicator(color: Color(0xFF6A00FF)),
             );
           }
 
-          final wishlist = snapshot.data ?? [];
+          // Newest-saved first (order comes from WishlistService); products
+          // that were deleted (null) or are still loading are skipped.
+          final wishlist = <Map<String, dynamic>>[
+            for (final id in ids)
+              if (_products[id] != null)
+                <String, dynamic>{
+                  'type': 'user',
+                  'id': id,
+                  'data': _products[id],
+                },
+          ];
 
-          if (wishlist.isEmpty) return _buildEmptyState(isSmall);
+          if (wishlist.isEmpty) {
+            // RELIABILITY: explicit error state (product fetch failed).
+            if (_fetchFailed) return _buildErrorState(onRetry: _retryFetch);
+            // Products still being fetched → loader, not a false "empty".
+            if (_fetching.isNotEmpty ||
+                ids.any((id) => !_products.containsKey(id))) {
+              return const Center(
+                child: CircularProgressIndicator(color: Color(0xFF6A00FF)),
+              );
+            }
+            return _buildEmptyState(isSmall);
+          }
 
           // SCALABILITY: Column + Expanded so the trust banner always sits
           // below the scrollable grid without overlapping content.
@@ -409,7 +434,6 @@ class _WishlistPageState extends State<WishlistPage> {
                         : <dynamic>[];
 
                     final productId = item['id'] as String;
-                    final isRemoving = _removingIds.contains(productId);
 
                     return UserProductListing(
                       imageUrl: images.isNotEmpty
@@ -423,8 +447,9 @@ class _WishlistPageState extends State<WishlistPage> {
                       // Wishlist is an "other page" — pair the distance
                       // value with the owner's location in one badge.
                       showDistanceWithLocation: true,
-                      // RELIABILITY: reflect in-progress removal in UI
-                      isFavorite: !isRemoving,
+                      // Everything on this page is a favourite; removal is
+                      // optimistic, so the card simply leaves the list.
+                      isFavorite: true,
                       onPressed: () => Navigator.push(
                         context,
                         MaterialPageRoute(
@@ -432,11 +457,7 @@ class _WishlistPageState extends State<WishlistPage> {
                               UserProductDetailsPage(productId: productId, productData: data),
                         ),
                       ),
-                      // RELIABILITY: no-op when already removing (VoidCallback
-                      // is non-nullable, so null is not assignable)
-                      onFavoriteToggle: isRemoving
-                          ? () {} // no-op while in-flight — prevents double-tap
-                          : () => _removeFromWishlist(item),
+                      onFavoriteToggle: () => _removeFromWishlist(item),
                     );
                   },
                 ),

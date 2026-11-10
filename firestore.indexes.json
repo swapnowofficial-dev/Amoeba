@@ -204,7 +204,311 @@
         }
       ],
       "density": "SPARSE_ALL"
+    },
+    {
+      "collectionGroup": "UserProductList",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "category",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        },
+        {
+          "fieldPath": "__name__",
+          "order": "DESCENDING"
+        }
+      ],
+      "density": "SPARSE_ALL"
+    },
+    {
+      "collectionGroup": "swapRequests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "toUserId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "status",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        },
+        {
+          "fieldPath": "__name__",
+          "order": "DESCENDING"
+        }
+      ],
+      "density": "SPARSE_ALL"
+    },
+    {
+      "collectionGroup": "swapRequests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "fromUserId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        },
+        {
+          "fieldPath": "__name__",
+          "order": "DESCENDING"
+        }
+      ],
+      "density": "SPARSE_ALL"
+    },
+    {
+      "collectionGroup": "swapRequests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "participants",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "status",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "respondedAt",
+          "order": "DESCENDING"
+        },
+        {
+          "fieldPath": "__name__",
+          "order": "DESCENDING"
+        }
+      ],
+      "density": "SPARSE_ALL"
+    },
+    {
+      "collectionGroup": "swapRequests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "participants",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "fromUserId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "listedProduct.id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "status",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "__name__",
+          "order": "ASCENDING"
+        }
+      ],
+      "density": "SPARSE_ALL"
+    },
+    {
+      "collectionGroup": "swapRequests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "fromUserId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "toUserId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "status",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "__name__",
+          "order": "ASCENDING"
+        }
+      ],
+      "density": "SPARSE_ALL"
+    },
+    {
+      "collectionGroup": "exchangeHistory",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "participants",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "completedAt",
+          "order": "DESCENDING"
+        },
+        {
+          "fieldPath": "__name__",
+          "order": "DESCENDING"
+        }
+      ],
+      "density": "SPARSE_ALL"
     }
   ],
-  "fieldOverrides": []
+  "fieldOverrides": [
+    {
+      "collectionGroup": "messages",
+      "fieldPath": "text",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "messages",
+      "fieldPath": "fileUrl",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "messages",
+      "fieldPath": "extra",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "messages",
+      "fieldPath": "senderId",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "messages",
+      "fieldPath": "type",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "messages",
+      "fieldPath": "encrypted",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "chats",
+      "fieldPath": "lastMessage",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "chats",
+      "fieldPath": "lastSenderId",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "chats",
+      "fieldPath": "lastStatus",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "chats",
+      "fieldPath": "typing",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "chats",
+      "fieldPath": "intent",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "UserProductList",
+      "fieldPath": "description",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "UserProductList",
+      "fieldPath": "images",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "users",
+      "fieldPath": "online",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "users",
+      "fieldPath": "lastSeen",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "users",
+      "fieldPath": "fcmToken",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "users",
+      "fieldPath": "profileImage",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "notifications",
+      "fieldPath": "title",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "notifications",
+      "fieldPath": "body",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "notifications",
+      "fieldPath": "data",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "swapRequests",
+      "fieldPath": "fromUserName",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "swapRequests",
+      "fieldPath": "fromUserImage",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "swapRequests",
+      "fieldPath": "toUserName",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "swapRequests",
+      "fieldPath": "toUserImage",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "swapRequests",
+      "fieldPath": "offeredProducts",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "swapRequests",
+      "fieldPath": "cancelReason",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "exchangeHistory",
+      "fieldPath": "participantNames",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "exchangeHistory",
+      "fieldPath": "listedProduct",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "exchangeHistory",
+      "fieldPath": "offeredProducts",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "exchangeHistory",
+      "fieldPath": "reason",
+      "indexes": []
+    }
+  ]
 }
