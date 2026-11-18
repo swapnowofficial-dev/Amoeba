@@ -260,7 +260,7 @@ class _HomePageState extends State<HomePage> {
     final needsMore = _eligibleCount < _kMinEligible;
     final shortContent = _scrollController.hasClients &&
         _scrollController.position.maxScrollExtent -
-                _scrollController.position.pixels <
+            _scrollController.position.pixels <
             400;
     if ((needsMore || shortContent) && _autoBudget > 0) {
       _autoBudget--;
@@ -287,7 +287,7 @@ class _HomePageState extends State<HomePage> {
     // a "load older" error is showing so a failing network isn't hammered on
     // every scroll tick (the footer's Retry button is the way out).
     if (_scrollController.position.pixels >=
-            _scrollController.position.maxScrollExtent - 400 &&
+        _scrollController.position.maxScrollExtent - 400 &&
         _feed.loadMoreError == null) {
       _autoBudget = _kAutoFetchBudget;
       _feed.loadMore();
@@ -1026,26 +1026,42 @@ class _HomePageState extends State<HomePage> {
         highlightColor: _kPrimaryDark.withOpacity(0.05),
         onTap: () => Navigator.push(
             context, MaterialPageRoute(builder: (_) => const ProfilePageScreen())),
-        // FIX: reuse the exact same _circleIcon chrome (padding/border/
-        // shadow) the wishlist button uses, with a child sized to exactly
-        // match the icon's footprint (`size` x `size`) either way -- so
-        // the two circles come out pixel-identical instead of the photo
-        // version being sized by its own separate width/height+border.
-        child: _circleIcon(
-          hasPhoto
-              ? ClipOval(
-            child: SizedBox(
-              width: size,
-              height: size,
-              child: Image.network(
-                _profileImageUrl!,
-                fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) =>
-                    Icon(Icons.person_rounded, size: size, color: _kPrimaryDark),
+        // FIX: with a photo, the image now fills the WHOLE circle (same
+        // outer diameter as the wishlist button: icon size + 2*8 padding +
+        // 2*1 border) instead of sitting in a tiny `size` x `size` box
+        // inside the padded chrome, which made it look small.
+        child: hasPhoto
+            ? Container(
+          width: size + 18,
+          height: size + 18,
+          decoration: BoxDecoration(
+            color: Colors.white,
+            shape: BoxShape.circle,
+            border: Border.all(
+                color: _kPrimaryDark.withOpacity(0.06), width: 1),
+            boxShadow: [
+              BoxShadow(
+                color: _kPrimaryDark.withOpacity(0.08),
+                blurRadius: 10,
+                offset: const Offset(0, 2),
+              ),
+            ],
+          ),
+          child: ClipOval(
+            child: Image.network(
+              _profileImageUrl!,
+              width: size + 16,
+              height: size + 16,
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => Center(
+                child: Icon(Icons.person_rounded,
+                    size: size, color: _kPrimaryDark),
               ),
             ),
-          )
-              : Icon(Icons.person_rounded, size: size, color: _kPrimaryDark),
+          ),
+        )
+            : _circleIcon(
+          Icon(Icons.person_rounded, size: size, color: _kPrimaryDark),
         ),
       ),
     );
@@ -1103,13 +1119,13 @@ class _HomePageState extends State<HomePage> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
-                      Icons.filter_list,
+                      Icons.filter_list_rounded,
                       color: hasFilters ? _kPrimaryDark : Colors.grey,
                       size: _BP.isTablet(context) ? 22 : 20,
                     ),
                     const SizedBox(width: 4),
                     Text(
-                      "Filter",
+                      "Categories",
                       style: TextStyle(
                         color: hasFilters ? _kPrimaryDark : Colors.grey[700],
                         fontWeight: FontWeight.w600,
@@ -1175,7 +1191,7 @@ class _HomePageState extends State<HomePage> {
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
                         Text(
-                          "Filter by Category",
+                          "Categories",
                           style: TextStyle(
                             fontSize: isTablet ? 18 : 16,
                             fontWeight: FontWeight.w600,
@@ -1410,8 +1426,8 @@ class _HomePageState extends State<HomePage> {
             .toList();
         final midRange = _processedItems
             .where((e) =>
-                (e['distance'] as double) > 15 &&
-                (e['distance'] as double) <= 100)
+        (e['distance'] as double) > 15 &&
+            (e['distance'] as double) <= 100)
             .toList();
 
         // Only nearby (0-15km) and midRange (15-100km) are shown — items
@@ -1422,18 +1438,18 @@ class _HomePageState extends State<HomePage> {
             return SliverToBoxAdapter(
               child: (_feed.isLoadingMore || _autoBudget > 0)
                   ? const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 40),
-                      child: Center(
-                        child: SizedBox(
-                          width: 22,
-                          height: 22,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: _kPrimaryDark,
-                          ),
-                        ),
-                      ),
-                    )
+                padding: EdgeInsets.symmetric(vertical: 40),
+                child: Center(
+                  child: SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: _kPrimaryDark,
+                    ),
+                  ),
+                ),
+              )
                   : _buildFooter(context),
             );
           }

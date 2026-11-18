@@ -236,6 +236,20 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // ---------------- paymentLedger (one row per captured payment) ----------------
+    // Written ONLY by _fulfillPayment / the Razorpay webhook via the Admin SDK
+    // (which bypasses these rules). A user may read their own rows — the app
+    // listens for its row's `fulfilledAt` to learn the server has confirmed a
+    // payment when its own verify call couldn't get through. Reads are a
+    // QUERY on uid == auth.uid (see lib/start/payment_recovery.dart).
+    //
+    // `paymentOrders` and `webhookEvents` are server-internal and have no rule
+    // on purpose: they fall through to the default deny at the bottom.
+    match /paymentLedger/{paymentId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow write: if false;
+    }
+
     // ---------------- chats ----------------
 // ---------------- chats ----------------
 match /chats/{chatId} {
@@ -427,11 +441,54 @@ match /{path=**}/ads/{adId} {
          resource.data.toUserId == request.auth.uid ||
          request.auth.uid in resource.data.participants);
 
+      // NEW: optional `extraOffer` on a swap — either
+      //   {type:'product', message}        → offeredProducts has exactly 2
+      //   {type:'cash', amount, message}   → offeredProducts has exactly 1,
+      //                                      amount is an int in 1..9999999
+      // message is optional and at most 200 chars. The field is absent when
+      // there is no extra offer (clients omit the key rather than send
+      // null), and buy requests can never carry one. Keep the limits in sync
+      // with lib/chats/extra_offer.dart.
+      function validExtraOffer(d) {
+        return !('extraOffer' in d)
+          || (
+            d.extraOffer is map
+            && d.extraOffer.get('message', '') is string
+            && d.extraOffer.get('message', '').size() <= 200
+            && (
+              (d.extraOffer.get('type', '') == 'product'
+                && d.offeredProducts.size() == 2)
+              || (d.extraOffer.get('type', '') == 'cash'
+                && d.offeredProducts.size() == 1
+                && d.extraOffer.get('amount', 0) is int
+                && d.extraOffer.get('amount', 0) > 0
+                && d.extraOffer.get('amount', 0) <= 9999999)
+            )
+          );
+      }
+
+      // NEW: requestType is 'swap' (default for docs/clients that don't send
+      // it) or 'buy'.
+      //   swap — must offer at least one product, as before.
+      //   buy  — offers nothing, and is only allowed for users who have paid
+      //          the one-time lifetime fee. That flag can only be set by
+      //          verifyListingPayment's server-side signature check (see the
+      //          users rule above), so skipping the payment page in a
+      //          modified client can't get a buy request through.
       allow create: if request.auth != null &&
         request.resource.data.fromUserId == request.auth.uid &&
         request.resource.data.status == 'pending' &&
         request.resource.data.participants ==
-          [request.resource.data.fromUserId, request.resource.data.toUserId];
+          [request.resource.data.fromUserId, request.resource.data.toUserId] &&
+        (
+          (request.resource.data.get('requestType', 'swap') == 'swap'
+            && request.resource.data.get('offeredProducts', []).size() > 0
+            && validExtraOffer(request.resource.data))
+          || (request.resource.data.get('requestType', 'swap') == 'buy'
+            && request.resource.data.get('offeredProducts', []).size() == 0
+            && !('extraOffer' in request.resource.data)
+            && userData(request.auth.uid).get('hasLifetimeListingAccess', false) == true)
+        );
 
       // FIX: previously either participant could set `status` to anything,
       // which let fromUserId "self-accept" their own request. Status
@@ -456,6 +513,10 @@ match /{path=**}/ads/{adId} {
         request.resource.data.fromUserId == resource.data.fromUserId &&
         request.resource.data.toUserId == resource.data.toUserId &&
         request.resource.data.participants == resource.data.participants &&
+        // NEW: the offer itself can't be edited after sending — otherwise the
+        // requester could bump/trim the extra offer after the seller accepted.
+        request.resource.data.get('extraOffer', null) == resource.data.get('extraOffer', null) &&
+        request.resource.data.get('requestType', 'swap') == resource.data.get('requestType', 'swap') &&
         (
           (request.auth.uid == resource.data.toUserId
             && resource.data.status == 'pending'

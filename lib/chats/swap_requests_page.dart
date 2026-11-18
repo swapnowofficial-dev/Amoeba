@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'chatscreen.dart';
+import 'extra_offer.dart';
 import 'swap_request_service.dart';
 
 class _T {
@@ -119,6 +120,9 @@ class _SwapRequestsPageState extends State<SwapRequestsPage>
     final offered = ((data['offeredProducts'] as List?) ?? [])
         .map((e) => Map<String, dynamic>.from(e as Map))
         .toList();
+    // NEW: optional "I can add another product / pay an additional amount"
+    // the requester attached, so the receiver sees the full offer.
+    final extraOffer = readExtraOffer(data['extraOffer']);
     final busy = _busyIds.contains(requestId);
 
     return Container(
@@ -163,7 +167,11 @@ class _SwapRequestsPageState extends State<SwapRequestsPage>
                     style: const TextStyle(fontSize: 13.5, color: _T.textDark, height: 1.3),
                     children: [
                       TextSpan(text: fromName, style: const TextStyle(fontWeight: FontWeight.w700)),
-                      const TextSpan(text: ' wants to swap for your item'),
+                      // NEW: buy requests read "wants to buy", swaps unchanged.
+                      TextSpan(
+                          text: data['requestType'] == 'buy'
+                              ? ' wants to buy your item'
+                              : ' wants to swap for your item'),
                     ],
                   ),
                 ),
@@ -220,6 +228,12 @@ class _SwapRequestsPageState extends State<SwapRequestsPage>
               ],
             ),
           ),
+
+          // NEW: the extra offer (additional product / amount + note).
+          if (extraOffer != null) ...[
+            const SizedBox(height: 10),
+            ExtraOfferBox(extra: extraOffer),
+          ],
 
           const SizedBox(height: 14),
 
@@ -341,6 +355,8 @@ class _SwapRequestsPageState extends State<SwapRequestsPage>
                 .map((e) => Map<String, dynamic>.from(e as Map))
                 .toList();
             final chatId = data['chatId'] as String?;
+            // NEW: keep the agreed extra offer visible after accepting.
+            final extraOffer = readExtraOffer(data['extraOffer']);
             final busy = _busyIds.contains(requestId);
 
             return Container(
@@ -393,6 +409,11 @@ class _SwapRequestsPageState extends State<SwapRequestsPage>
                       ],
                     ),
                   ),
+
+                  if (extraOffer != null) ...[
+                    const SizedBox(height: 10),
+                    ExtraOfferBox(extra: extraOffer, compact: true),
+                  ],
 
                   const SizedBox(height: 12),
                   Divider(height: 1, color: Colors.grey.shade100),

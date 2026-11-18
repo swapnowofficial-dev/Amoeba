@@ -21,28 +21,11 @@ class PersonalDetailsPage extends StatefulWidget {
   State<PersonalDetailsPage> createState() => _PersonalDetailsPageState();
 }
 
-// FIX(perf): Immutable snapshot of referral-check UI state, held in a single
-// ValueNotifier below instead of three separate setState()-driven bools.
-// Keeping them together means one notification instead of three, and lets
-// the suffix-icon + helper-text widgets rebuild independently of the rest
-// of the page.
-class _ReferralStatus {
-  final bool isChecking;
-  final bool checked;
-  final bool isValid;
-  const _ReferralStatus({
-    this.isChecking = false,
-    this.checked = false,
-    this.isValid = false,
-  });
-}
-
 class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
   // ── Controllers & Focus ────────────────────────────────────────────────────
   final TextEditingController _nameController     = TextEditingController();
   final TextEditingController _emailController    = TextEditingController();
   final TextEditingController _locationController = TextEditingController();
-  final TextEditingController _referralController = TextEditingController();
 
   final FocusNode _locationFocusNode = FocusNode();
   final LayerLink _layerLink         = LayerLink();
@@ -60,8 +43,6 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
   ValueNotifier<bool>(false);
   final ValueNotifier<bool> _isDetectingLocationNotifier =
   ValueNotifier<bool>(false);
-  final ValueNotifier<_ReferralStatus> _referralStatusNotifier =
-  ValueNotifier<_ReferralStatus>(const _ReferralStatus());
 
   // These feed the overlay only (rebuilt imperatively via _showOverlay()),
   // not this State's build() — so they stay as plain fields with no
@@ -72,9 +53,6 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
   double? _latitude;
   double? _longitude;
   Timer?       _debounce;
-  Timer?       _referralDebounce;
-
-  String? _referralDocId;
 
   // ── Constants ──────────────────────────────────────────────────────────────
   static const _purple      = Color(0xFF5800B3);
@@ -117,18 +95,15 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
   @override
   void dispose() {
     _debounce?.cancel();
-    _referralDebounce?.cancel();    // FIX: cancel referral debounce on dispose
     _removeOverlay();
     _locationFocusNode.dispose();
     _nameController.dispose();
     _emailController.dispose();
     _locationController.dispose();
-    _referralController.dispose();
     _imageFileNotifier.dispose();
     _isLoadingNotifier.dispose();
     _isFetchingSuggestionsNotifier.dispose();
     _isDetectingLocationNotifier.dispose();
-    _referralStatusNotifier.dispose();
     super.dispose();
   }
 
@@ -344,78 +319,6 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
     }
   }
 
-  // ── Referral ───────────────────────────────────────────────────────────────
-
-  // FIX: Referral field now debounced — was firing a Firestore query on
-  // every single keystroke. 600 ms delay batches rapid typing into one call.
-  void _onReferralChanged(String val) {
-    _referralDebounce?.cancel();
-    if (val.isEmpty) {
-      _referralDocId = null;
-      _referralStatusNotifier.value = const _ReferralStatus();
-      return;
-    }
-    _referralDebounce = Timer(
-      const Duration(milliseconds: 600),
-          () => _validateReferral(val.trim()),
-    );
-  }
-
-  Future<void> _validateReferral(String code) async {
-    if (code.isEmpty) {
-      _referralDocId = null;
-      _referralStatusNotifier.value = const _ReferralStatus();
-      return;
-    }
-    if (!mounted) return;
-    _referralStatusNotifier.value =
-        _ReferralStatus(isChecking: true, checked: false, isValid: false);
-    try {
-      final query = await FirebaseFirestore.instance
-          .collection('referrals')
-          .where('code', isEqualTo: code)
-          .limit(1)
-          .get();
-
-      if (!mounted) return;
-
-      if (query.docs.isNotEmpty) {
-        final data     = query.docs.first.data();
-        final expiry   = (data['activeUntil'] as Timestamp?)?.toDate();
-        final isActive = expiry == null || DateTime.now().isBefore(expiry);
-
-        if (isActive && data['active'] == true) {
-          _referralDocId = query.docs.first.id;
-          _referralStatusNotifier.value =
-          const _ReferralStatus(isChecking: false, checked: true, isValid: true);
-        } else {
-          _referralDocId = null;
-          _referralStatusNotifier.value = const _ReferralStatus(
-              isChecking: false, checked: true, isValid: false);
-        }
-      } else {
-        _referralDocId = null;
-        _referralStatusNotifier.value = const _ReferralStatus(
-            isChecking: false, checked: true, isValid: false);
-      }
-    } catch (_) {
-      if (mounted) _showErrorSnack('Error checking referral code. Try again.');
-      _referralStatusNotifier.value = _ReferralStatus(
-        isChecking: false,
-        checked: _referralStatusNotifier.value.checked,
-        isValid: _referralStatusNotifier.value.isValid,
-      );
-    } finally {
-      if (mounted && _referralStatusNotifier.value.isChecking) {
-        _referralStatusNotifier.value = _ReferralStatus(
-          isChecking: false,
-          checked: _referralStatusNotifier.value.checked,
-          isValid: _referralStatusNotifier.value.isValid,
-        );
-      }
-    }
-  }
-
   // ── Pick image ─────────────────────────────────────────────────────────────
   Future<void> _pickImage() async {
     final picked = await ImagePicker().pickImage(
@@ -444,12 +347,12 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
 
   // ── Submit ─────────────────────────────────────────────────────────────────
   // FIX(perf): This used to await putFile() -> getDownloadURL() -> Firestore
-  // set() -> (maybe) referral transaction, all before navigating — so the
+  // set(), all before navigating — so the
   // user sat on a spinner for the full Storage round trip (often the
   // slowest step on a weak connection) even though nothing on the next
   // page (StartingPage/Wrapper) actually needs the photo to be uploaded
   // yet. Now: write the core profile doc (fast, no Storage dependency),
-  // navigate immediately, and let the image upload + referral increment
+  // navigate immediately, and let the optional image upload
   // finish in the background via _finishImageUpload, which patches
   // `profileImage` into the same doc once it resolves.
   Future<void> _submitDetails() async {
@@ -462,8 +365,8 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
     final location = _locationController.text.trim();
     final imageFile = _imageFileNotifier.value;
 
-    if (name.isEmpty || email.isEmpty || location.isEmpty || imageFile == null) {
-      _showErrorSnack('Please fill in all fields and add a profile photo.');
+    if (name.isEmpty || email.isEmpty || location.isEmpty) {
+      _showErrorSnack('Please fill in all required fields.');
       return;
     }
 
@@ -487,15 +390,14 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
     try {
       // FIX(security): Verify file still exists and is within size limits
       // before attempting upload — file could be deleted between pick and submit.
-      final fileLength = await imageFile.length();
-      if (fileLength > _maxImageBytes) {
-        _showErrorSnack('Image is too large. Please choose one under 5 MB.');
-        return;
+      // Photo is optional — only validate it if the user picked one.
+      if (imageFile != null) {
+        final fileLength = await imageFile.length();
+        if (fileLength > _maxImageBytes) {
+          _showErrorSnack('Image is too large. Please choose one under 5 MB.');
+          return;
+        }
       }
-
-      final referralStatus  = _referralStatusNotifier.value;
-      final referralCode    = referralStatus.isValid ? _referralController.text.trim() : null;
-      final referralDocId   = referralStatus.isValid ? _referralDocId : null;
 
       // FIX(perf): Core doc write — everything the app needs to route and
       // display the user, minus the photo. This is a single small Firestore
@@ -514,20 +416,17 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
         // FIX(perf): left null here on purpose — filled in by
         // _finishImageUpload once the Storage upload completes.
         'profileImage':     null,
-        'referralCodeUsed': referralCode,
         'role':             'user',
         'onboardingStep':   'starting_page', // CHANGED: was 'payment'
         'createdAt':        FieldValue.serverTimestamp(),
       }, SetOptions(merge: true)); // FIX: merge:true → idempotent on retry
 
       // FIX(perf): Fire-and-forget — deliberately not awaited. Runs after
-      // this function returns/navigates, so the photo upload and referral
-      // increment no longer sit on the critical path to StartingPage.
-      unawaited(_finishImageUpload(
-        uid:           uid,
-        imageFile:     imageFile,
-        referralDocId: referralDocId,
-      ));
+      // this function returns/navigates, so the photo upload no longer
+      // sits on the critical path to StartingPage.
+      if (imageFile != null) {
+        unawaited(_finishImageUpload(uid: uid, imageFile: imageFile));
+      }
 
       if (!mounted) return;
 
@@ -547,7 +446,7 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
   }
 
   // FIX(perf/gap): Extracted background continuation for the slow part of
-  // submit (Storage upload + download URL + referral transaction).
+  // submit (Storage upload + download URL).
   // Deliberately does NOT check `mounted` or touch `context` — by the time
   // this resolves, the user is very likely already on StartingPage (or has
   // backgrounded the app), and this task must keep running regardless of
@@ -558,7 +457,6 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
   Future<void> _finishImageUpload({
     required String uid,
     required File imageFile,
-    required String? referralDocId,
   }) async {
     try {
       final ref = FirebaseStorage.instance
@@ -576,40 +474,6 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
         {'profileImage': imageUrl},
         SetOptions(merge: true),
       );
-
-      if (referralDocId != null) {
-        final refDoc = FirebaseFirestore.instance
-            .collection('referrals')
-            .doc(referralDocId);
-        // FIX(security): replay guard — one doc per (code, uid), created
-        // only on first redemption. Must be read+written inside the SAME
-        // transaction as the joinedUsers increment so the check-then-write
-        // is atomic (matches the rule at referrals/{code}/joinedBy/{uid}).
-        final joinedByDoc = refDoc.collection('joinedBy').doc(uid);
-        await FirebaseFirestore.instance.runTransaction((tx) async {
-          // All reads must happen before any writes in a Firestore
-          // transaction, so read both docs first.
-          final snapshot     = await tx.get(refDoc);
-          final alreadyJoined = await tx.get(joinedByDoc);
-
-          if (snapshot.exists && !alreadyJoined.exists) {
-            final data   = snapshot.data() as Map<String, dynamic>;
-            final joined =
-            (data['joinedUsers'] is int) ? data['joinedUsers'] as int : 0;
-            tx.update(refDoc, {
-              'joinedUsers':  joined + 1,
-              'lastJoinedAt': FieldValue.serverTimestamp(),
-            });
-            tx.set(joinedByDoc, {
-              'uid':      uid,
-              'joinedAt': FieldValue.serverTimestamp(),
-            });
-          }
-          // If alreadyJoined.exists, this account has already redeemed
-          // this code — silently skip the increment (matches the rule's
-          // enforcement; this is defense-in-depth, not the actual guard).
-        });
-      }
     } catch (_) {
       // FIX(gap): Swallow silently — this is a detached background task,
       // there's no UI left to show an error on. profileImage stays null
@@ -730,7 +594,7 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
 
               SizedBox(height: gapSm * 0.6),
               Text(
-                'Tap to add photo',
+                'Tap to add photo (optional)',
                 style: TextStyle(
                   color:    Colors.grey.shade500,
                   fontSize: (screenW * 0.03).clamp(10.0, 13.0),
@@ -829,79 +693,6 @@ class _PersonalDetailsPageState extends State<PersonalDetailsPage> {
               ),
 
               SizedBox(height: gapMd),
-
-              // ── Referral ──────────────────────────────────────────────────
-              _buildLabel('Referral Code  (Optional)', labelFontSz),
-              SizedBox(height: gapSm * 0.5),
-              // FIX(perf): isolated to _referralStatusNotifier so typing in
-              // the referral field never touches the rest of the form.
-              ValueListenableBuilder<_ReferralStatus>(
-                valueListenable: _referralStatusNotifier,
-                builder: (context, status, _) => SizedBox(
-                  height: fieldH,
-                  child: TextField(
-                    controller:  _referralController,
-                    style:       TextStyle(fontSize: hintFontSz),
-                    // FIX: Route through debounced handler — was firing a
-                    // Firestore query on every single keystroke.
-                    onChanged:   _onReferralChanged,
-                    decoration:  InputDecoration(
-                      hintText:       'Enter referral code',
-                      hintStyle:      TextStyle(fontSize: hintFontSz),
-                      contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 14, vertical: 0),
-                      suffixIcon: status.isChecking
-                          ? const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: SizedBox(
-                          width:  18,
-                          height: 18,
-                          child: CircularProgressIndicator(
-                              strokeWidth: 2, color: _purple),
-                        ),
-                      )
-                          : status.checked
-                          ? Icon(
-                        status.isValid
-                            ? Icons.check_circle_rounded
-                            : Icons.cancel_rounded,
-                        color: status.isValid
-                            ? Colors.green
-                            : Colors.red,
-                        size: 22,
-                      )
-                          : null,
-                      border:        _borderNormal,
-                      enabledBorder: _borderNormal,
-                      focusedBorder: _borderFocused,
-                    ),
-                  ),
-                ),
-              ),
-
-              ValueListenableBuilder<_ReferralStatus>(
-                valueListenable: _referralStatusNotifier,
-                builder: (context, status, _) => status.checked
-                    ? Padding(
-                  padding: EdgeInsets.only(top: gapSm * 0.5),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      status.isValid
-                          ? '✓ Referral code applied!'
-                          : '✗ Invalid or expired referral code.',
-                      style: TextStyle(
-                        fontSize:   (screenW * 0.03).clamp(11.0, 13.0),
-                        color:      status.isValid ? Colors.green : Colors.red,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ),
-                )
-                    : const SizedBox.shrink(),
-              ),
-
-              SizedBox(height: gapMd * 1.4),
 
               // ── Save button ───────────────────────────────────────────────
               // FIX(perf): isolated to _isLoadingNotifier.

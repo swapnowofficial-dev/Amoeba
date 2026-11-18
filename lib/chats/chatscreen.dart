@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:amoeba/chats/chatservice.dart';
+import 'package:amoeba/chats/extra_offer.dart'; // NEW: ExtraOfferBox / readExtraOffer
 import 'package:amoeba/chats/image_viewer.dart';
 import 'package:amoeba/chats/video_player.dart';
 import 'package:amoeba/chats/encryption_service.dart';
@@ -100,7 +101,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   // them in late-final fields keeps exactly one subscription per stream for
   // the lifetime of the open conversation (still fully real-time).
   late final Stream<QuerySnapshot> _messagesStream =
-      _chatService.getMessages(widget.chatId);
+  _chatService.getMessages(widget.chatId);
   late final Stream<DocumentSnapshot> _receiverDocStream = FirebaseFirestore
       .instance
       .collection('users')
@@ -117,11 +118,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final Set<String> _alreadySaved = {};
 
   // ── Encryption readiness ────────────────────────────────────────────────
-  // EncryptionService.ensureReady() does an async Cloud Function call on
-  // first use, so we can't assume it's ready the instant this screen opens.
-  // Kick it off in initState and gate send/decrypt on these flags instead
-  // of letting encrypt()/decrypt() throw mid-gesture.
+  // EncryptionService.ensureReady() reads the cached key (or, the very first
+  // time on a device, fetches it from a Cloud Function), so on a cold start it
+  // may not be ready the instant this screen opens. The message list is held
+  // back until it is (see _buildMessageList) and send/decrypt are gated on
+  // these flags instead of letting encrypt()/decrypt() throw mid-gesture.
   bool _encReady = false;
+  // FIX ("Decrypting…" flash): set when every automatic attempt to get the
+  // key has failed (e.g. offline on a fresh install) so the message area can
+  // show a real Retry instead of sitting on a placeholder forever.
+  bool _encFailed = false;
+  // Stops resume/retry taps from starting a second init loop while one runs.
+  bool _encInitInFlight = false;
 
   // Tracks the last snapshot length for which we called markMessagesAsSeen.
   // Prevents calling it on every single stream rebuild (would be hundreds of
@@ -154,6 +162,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _messageController.addListener(_onTypingChanged);
     _loadIntent();
     _loadSavedUrls();
+    // FIX ("Decrypting…" flash): EncryptionService is a singleton that keeps
+    // its key in memory, so after the first load it's ALREADY ready the
+    // moment any later chat opens. This screen used to start from
+    // `_encReady = false` regardless and only flip to true a frame or more
+    // later (after an async no-op), which is exactly when the first batch of
+    // messages painted as "🔒 Decrypting…". Read the real status up front.
+    _encReady = _enc.isReady;
     _initEncryption();
 
     _audioPlayer.setPlayerMode(PlayerMode.mediaPlayer); // ← add here
@@ -177,17 +192,99 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _initEncryption() async {
-    try {
-      await _enc.ensureReady();
-      if (mounted) setState(() => _encReady = true);
-    } catch (e, st) {
-      // TEMP DEBUG — leave this in until we know the root cause.
-      debugPrint('EncryptionService init failed: $e');
-      debugPrintStack(stackTrace: st);
-      if (mounted) {
-        _snack('Could not set up secure chat. Will retry automatically.', error: true);
+    if (_enc.isReady) {
+      if (mounted && (!_encReady || _encFailed)) {
+        setState(() {
+          _encReady = true;
+          _encFailed = false;
+        });
       }
+      return;
     }
+    if (_encInitInFlight) return;
+    _encInitInFlight = true;
+
+    // FIX: the old snackbar promised "Will retry automatically" but nothing
+    // ever did (only an app-resume did). Now it really retries — twice more,
+    // with a short pause — before giving up and showing the Retry button.
+    const retryDelays = [Duration(seconds: 2), Duration(seconds: 4)];
+    try {
+      for (var attempt = 0;; attempt++) {
+        try {
+          await _enc.ensureReady();
+          if (mounted) {
+            setState(() {
+              _encReady = true;
+              _encFailed = false;
+            });
+          }
+          return;
+        } catch (e, st) {
+          debugPrint('EncryptionService init failed (attempt ${attempt + 1}): $e');
+          debugPrintStack(stackTrace: st);
+          if (!mounted) return;
+          if (attempt >= retryDelays.length) {
+            setState(() => _encFailed = true);
+            return;
+          }
+          await Future.delayed(retryDelays[attempt]);
+          if (!mounted) return;
+        }
+      }
+    } finally {
+      _encInitInFlight = false;
+    }
+  }
+
+  // Shown in place of the message list when the chat key couldn't be loaded.
+  Widget _buildEncryptionRetry() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: _purple.withOpacity(0.08),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(Icons.lock_outline_rounded,
+                  size: 30, color: _purple.withOpacity(0.8)),
+            ),
+            const SizedBox(height: 14),
+            Text("Couldn't load your secure chat",
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.grey[700])),
+            const SizedBox(height: 4),
+            Text('Check your connection and try again.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12.5, color: Colors.grey[500])),
+            const SizedBox(height: 16),
+            ElevatedButton.icon(
+              onPressed: () {
+                setState(() => _encFailed = false);
+                _initEncryption();
+              },
+              icon: const Icon(Icons.refresh_rounded, size: 18),
+              label: const Text('Retry',
+                  style: TextStyle(fontWeight: FontWeight.w700)),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _purple,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12)),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   @override
@@ -352,7 +449,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (mounted) setState(() => _intent = intent);
 
       final requestId = intent['requestId'] as String?;
-      if (intent['type'] == 'swap' && requestId != null) {
+      // NEW: buy requests live in the same swapRequests collection and go
+      // through the same accepted → completed/cancelled lifecycle, so they
+      // get the same live status updates as swaps.
+      if ((intent['type'] == 'swap' || intent['type'] == 'buy') &&
+          requestId != null) {
         _subscribeToSwapRequest(requestId);
       }
     } on FirebaseException catch (_) {
@@ -389,7 +490,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (!_encReady) {
       try {
         await _enc.ensureReady();
-        if (mounted) setState(() => _encReady = true);
+        if (mounted) {
+          setState(() {
+            _encReady = true;
+            _encFailed = false;
+          });
+        }
       } catch (e) {
         debugPrint('EncryptionService retry failed: $e'); // TEMP DEBUG
         _snack('Secure chat isn\'t ready yet — please try again in a moment.', error: true);
@@ -1164,7 +1270,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     // case from onSwapCompleted (item swapped with someone else first).
     // `_liveSwapStatus` starts null until the subscription's first
     // snapshot arrives, so this only kicks in once we actually know.
-    if (intentType == 'swap' &&
+    if ((intentType == 'swap' || intentType == 'buy') &&
         _liveSwapStatus != null &&
         _liveSwapStatus != 'pending' &&
         _liveSwapStatus != 'accepted') {
@@ -1194,9 +1300,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final fromUserId = _intent!['fromUserId'] as String?;
     final iAmRequester = fromUserId != null && myUid == fromUserId;
 
-    final listedProduct = (!isBuy && iAmRequester)
-        ? (rawSwapProducts.isNotEmpty ? rawSwapProducts.first : null)
-        : rawListedProduct;
+    // FIX: this used to be a single product — `rawSwapProducts.first` for the
+    // requester — which silently hid any further offered product from them.
+    // Now a request can offer two (when "I Can Add Another Product" is used),
+    // so show ALL of the viewer's own items here.
+    final listedProducts = (!isBuy && iAmRequester)
+        ? rawSwapProducts
+        : (rawListedProduct != null
+        ? [rawListedProduct]
+        : <Map<String, dynamic>>[]);
     final swapProducts = (!isBuy && iAmRequester)
         ? (rawListedProduct != null ? [rawListedProduct] : <Map<String, dynamic>>[])
         : rawSwapProducts;
@@ -1242,8 +1354,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ),
             ),
             if (!_bannerCollapsed) ...[
-              if (listedProduct != null)
-                _buildProductChip(listedProduct, color,
+              for (final lp in listedProducts)
+                _buildProductChip(lp, color,
                     prefix: isBuy ? 'Interested in' : 'Wants in exchange for'),
               if (!isBuy && swapProducts.isNotEmpty) ...[
                 Padding(
@@ -1276,6 +1388,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   ),
                 ),
               ],
+              // NEW: the requester's optional extra offer (additional product /
+              // additional amount + note), visible to both sides of the chat.
+              if (readExtraOffer(_intent!['extraOffer']) != null)
+                Padding(
+                  padding: EdgeInsets.fromLTRB(
+                      _isSmall ? 10 : 14, 0, _isSmall ? 10 : 14, 10),
+                  child: ExtraOfferBox(
+                      extra: readExtraOffer(_intent!['extraOffer'])!,
+                      compact: true),
+                ),
             ],
             Divider(height: 1, color: color.withOpacity(0.15)),
           ],
@@ -1302,11 +1424,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         ? Icons.block_rounded
         : Icons.cancel_outlined;
 
+    // NEW: wording follows the request type (buy vs swap).
+    final bool isBuyIntent = _intent?['type'] == 'buy';
     final String message = isCompleted
-        ? 'This swap was completed 🎉'
+        ? (isBuyIntent ? 'This purchase was completed 🎉' : 'This swap was completed 🎉')
         : isAutoCancelled
-        ? 'This item was swapped with someone else — this request is no longer active.'
-        : 'This swap was cancelled.';
+        ? (isBuyIntent
+        ? 'This item was sold or swapped with someone else — this request is no longer active.'
+        : 'This item was swapped with someone else — this request is no longer active.')
+        : (isBuyIntent ? 'This purchase was cancelled.' : 'This swap was cancelled.');
 
     return Container(
       color: color.withOpacity(0.08),
@@ -1944,6 +2070,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           return const SizedBox.shrink();
         }
 
+        // FIX ("Decrypting…" flash): don't paint ANY bubbles until the chat key
+        // is ready. Previously encrypted messages rendered right away as a
+        // "🔒 Decrypting…" placeholder while the key loaded (or forever, if
+        // it never did). Now the area stays blank for that brief moment — the
+        // stream keeps loading underneath, so the real messages appear
+        // together the instant the key is ready — or shows a Retry if it
+        // couldn't be loaded. Gated BEFORE the "mark as seen" step below so
+        // messages aren't marked seen while the user can't see them yet.
+        if (!_encReady) {
+          return _encFailed ? _buildEncryptionRetry() : const SizedBox.shrink();
+        }
+
         if (snapshot.hasData) {
           final len = snapshot.data!.docs.length;
           if (len != _lastSeenSnapshotLength) {
@@ -2264,11 +2402,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final time = timestamp != null ? DateFormat('h:mm a').format(timestamp) : '';
     final selected = _selectedMessageIds.contains(doc.id);
 
-    // Guard against decrypting before EncryptionService has finished its
-    // async init — previously this threw a StateError the instant any
-    // encrypted message tried to render (see _enc.decrypt's _requireReady).
+    // The message list is only built once `_encReady` is true (see the gate
+    // in _buildMessageList), so decrypting here is always safe — and no
+    // "🔒 Decrypting…" placeholder is ever shown any more.
     if (type == 'text' && encrypted) {
-      text = _encReady ? _enc.decrypt(text) : '🔒 Decrypting…';
+      text = _enc.decrypt(text);
     }
 
     // WHATSAPP-STYLE MULTI-SELECT: once selection mode is active (any
