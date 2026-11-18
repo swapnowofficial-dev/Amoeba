@@ -1,6 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'chatservice.dart';
+import 'extra_offer.dart';
 
 /// Handles the swap-request lifecycle:
 /// create (pending, with dedup check) → accept (creates chat, sets intent)
@@ -186,9 +187,59 @@ class SwapRequestService {
     required String toUserImage,
     required Map<String, dynamic> listedProduct, // must include a real 'id'
     required List<Map<String, dynamic>> offeredProducts,
+    // NEW: 'swap' (default — unchanged behaviour) or 'buy'. A buy request is
+    // for users with nothing to offer: it carries NO offeredProducts, and the
+    // Firestore rules only allow it for users who have lifetime access.
+    String requestType = 'swap',
+    // NEW: optional sweetener on a swap — see lib/chats/extra_offer.dart for
+    // the exact shape ({type:'product'|'cash', amount?, message}). Pass null
+    // for none; the key is then left out of the doc entirely.
+    Map<String, dynamic>? extraOffer,
   }) async {
     final me = _auth.currentUser!;
     final productId = (listedProduct['id'] as String?) ?? '';
+
+    final isBuy = requestType == 'buy';
+    if (requestType != 'swap' && !isBuy) {
+      throw Exception('Unknown request type.');
+    }
+    if (isBuy && offeredProducts.isNotEmpty) {
+      throw Exception('A buy request cannot include offered products.');
+    }
+    if (!isBuy && offeredProducts.isEmpty) {
+      throw Exception('Pick a product to offer.');
+    }
+
+    // Validate + normalise the extra offer (mirrors the Firestore rules, so a
+    // bad value fails here with a readable message instead of a bare
+    // permission-denied).
+    Map<String, dynamic>? cleanExtra;
+    if (extraOffer != null) {
+      if (isBuy) throw Exception('A buy request cannot include an extra offer.');
+      final type = extraOffer['type'];
+      final message =
+      ((extraOffer['message'] as String?) ?? '').trim();
+      if (message.length > kExtraOfferMaxMessage) {
+        throw Exception('Your message is too long (max $kExtraOfferMaxMessage characters).');
+      }
+      if (type == 'product') {
+        if (offeredProducts.length != 2) {
+          throw Exception('Pick the additional product to include.');
+        }
+        cleanExtra = {'type': 'product', 'message': message};
+      } else if (type == 'cash') {
+        final amount = extraOffer['amount'];
+        if (amount is! int || amount <= 0 || amount > kExtraOfferMaxAmount) {
+          throw Exception('Enter a valid additional amount.');
+        }
+        if (offeredProducts.length != 1) {
+          throw Exception('An additional amount goes with a single product.');
+        }
+        cleanExtra = {'type': 'cash', 'amount': amount, 'message': message};
+      } else {
+        throw Exception('Unknown extra offer type.');
+      }
+    }
 
     if (await _hasActiveRequest(productId)) {
       throw Exception('You already have an active swap request for this item.');
@@ -237,6 +288,12 @@ class SwapRequestService {
       'participants': [me.uid, toUserId],
       'listedProduct': listedProduct,
       'offeredProducts': offeredProducts,
+      // NEW: 'swap' | 'buy'. Requests created before this field existed have
+      // none and are always treated as swaps by every reader.
+      'requestType': isBuy ? 'buy' : 'swap',
+      // NEW: only present when the requester added an extra offer. Omitted
+      // (not null) otherwise — the Firestore rules check key presence.
+      if (cleanExtra != null) 'extraOffer': cleanExtra,
       'productIds': productIds,
       // pending | accepted | declined | completed | cancelled
       'status': 'pending',
@@ -263,8 +320,8 @@ class SwapRequestService {
         .where('toUserId', isEqualTo: uid)
         .where('status', isEqualTo: 'pending')
         .orderBy('createdAt', descending: true)
-        // PERF: bounded. Live (a new request / a status flip must show up
-        // instantly), but never an unbounded result set.
+    // PERF: bounded. Live (a new request / a status flip must show up
+    // instantly), but never an unbounded result set.
         .limit(50)
         .snapshots();
   }
@@ -276,7 +333,7 @@ class SwapRequestService {
         .collection('swapRequests')
         .where('fromUserId', isEqualTo: uid)
         .orderBy('createdAt', descending: true)
-        // PERF: bounded (most recent 100). Status changes stay live.
+    // PERF: bounded (most recent 100). Status changes stay live.
         .limit(100)
         .snapshots();
   }
@@ -294,7 +351,7 @@ class SwapRequestService {
         .where('participants', arrayContains: uid)
         .where('status', isEqualTo: 'accepted')
         .orderBy('respondedAt', descending: true)
-        // PERF: bounded; a user realistically has few simultaneous swaps.
+    // PERF: bounded; a user realistically has few simultaneous swaps.
         .limit(50)
         .snapshots();
   }
@@ -320,8 +377,8 @@ class SwapRequestService {
         .collection('exchangeHistory')
         .where('participants', arrayContains: uid)
         .orderBy('completedAt', descending: true)
-        // PERF: completed/cancelled history is static — bounded to the most
-        // recent 100 (add startAfterDocument paging if users exceed this).
+    // PERF: completed/cancelled history is static — bounded to the most
+    // recent 100 (add startAfterDocument paging if users exceed this).
         .limit(100)
         .snapshots();
   }
@@ -349,9 +406,17 @@ class SwapRequestService {
 
     await _firestore.collection('chats').doc(chatId).set({
       'intent': {
-        'type': 'swap',
+        // NEW: ChatScreen already renders type 'buy' ("Wants to Buy" /
+        // "Interested in"); anything without requestType is an old swap.
+        'type': data['requestType'] == 'buy' ? 'buy' : 'swap',
         'listedProduct': data['listedProduct'],
         'swapProducts': data['offeredProducts'],
+        // NEW: carried into the chat so the banner keeps showing the extra
+        // offer after accepting. This write is a *merge*, which deep-merges
+        // the nested `intent` map — so when THIS request has no extra offer
+        // we must explicitly delete the field, otherwise a stale one from an
+        // earlier swap between the same two people would stick around.
+        'extraOffer': data['extraOffer'] ?? FieldValue.delete(),
         // Direction of the deal — without these the chat screen can't tell
         // who asked for what, and ends up showing the same "wants X /
         // offering Y" text to both sides regardless of which side they're on.

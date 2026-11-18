@@ -140,7 +140,6 @@ class Wrapper extends StatelessWidget {
       final name = data['name']?.toString().trim() ?? '';
       final email = data['email']?.toString().trim() ?? '';
       final location = data['location']?.toString().trim() ?? '';
-      final image = data['profileImage']?.toString().trim() ?? '';
       // Checkpoint written by each onboarding step:
       // 'personal_details' -> 'starting_page' -> 'done'
       // (payment step removed from this chain)
@@ -163,8 +162,7 @@ class Wrapper extends StatelessWidget {
 
       final profileComplete = name.isNotEmpty &&
           email.isNotEmpty &&
-          location.isNotEmpty &&
-          image.isNotEmpty;
+          location.isNotEmpty;
 
       // Resume exactly where the user left off:
       // OTP (handled above by authStateChanges) -> PersonalDetails ->

@@ -2,11 +2,17 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:amoeba/Advertisement/location_ad.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'; // NEW: digit-only formatter for the extra-offer amount
 import 'package:geolocator/geolocator.dart';
 import '../chats/chatscreen.dart';
+import '../chats/extra_offer.dart'; // NEW: kExtraOfferMax* limits
 import '../chats/swap_request_service.dart';
 import '../chats/swap_requests_page.dart';
+import 'buy_access_payment.dart';
 import 'model/user_product_listing.dart' show formatDistanceLabel;
+// NEW: "Add a new product" from inside the swap sheet reuses the existing
+// listing screen as-is (only this one class is needed here).
+import 'product_page.dart' show UserProductListingPage;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DESIGN TOKENS
@@ -23,6 +29,14 @@ class _T {
   static const textMid     = Color(0xFF555566);
   static const textLight   = Color(0xFF9999AA);
 }
+
+// NEW: the two ways to start from the "Send swap request" button.
+//   haveProduct — user offers one of their own listings (existing swap flow,
+//                 now with an "Add a new product" shortcut).
+//   buyIt       — user has nothing to offer and wants to buy instead: needs the
+//                 one-time lifetime access fee (skipped if already paid), then
+//                 a buy request goes to the seller.
+enum _SwapChoice { haveProduct, buyIt }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // RESPONSIVE HELPER
@@ -208,6 +222,10 @@ class _UserProductDetailsPageState extends State<UserProductDetailsPage> {
   Future<void> _loadMyProducts() async {
     if (_myProductsLoaded) return;
     final uid  = FirebaseAuth.instance.currentUser!.uid;
+    // FIX: a failed query used to throw out of the tap handler with no
+    // feedback at all (the sheet just never opened). The error still
+    // propagates, but callers now catch it and show a snackbar — see
+    // _showSwapSheet / _addProductThenReopenSheet.
     final snap = await FirebaseFirestore.instance
         .collection('UserProductList')
         .where('userId', isEqualTo: uid)
@@ -968,13 +986,112 @@ class _UserProductDetailsPageState extends State<UserProductDetailsPage> {
       _showSnack("You can't swap with your own listing.");
       return;
     }
-    await _showSwapSheet();
+
+    // NEW: ask HOW the user wants to proceed before anything else.
+    final choice = await _showSwapChoiceSheet();
+    if (choice == null || !mounted) return; // dismissed
+    switch (choice) {
+      case _SwapChoice.haveProduct:
+        await _showSwapSheet();
+        break;
+      case _SwapChoice.buyIt:
+        await _startBuyFlow();
+        break;
+    }
+  }
+
+  // ─── CHOICE SHEET: swap with my product / buy instead ────────────────────
+  Future<_SwapChoice?> _showSwapChoiceSheet() {
+    return showModalBottomSheet<_SwapChoice>(
+      context:            context,
+      isScrollControlled: true,
+      backgroundColor:    Colors.transparent,
+      builder: (_) => const _SwapChoiceSheet(),
+    );
+  }
+
+  // ─── BUY FLOW (lifetime-access gate → safety → buy request) ──────────────
+  // "I Don't Have a Product, but I Can Buy It":
+  //   • already paid the lifetime fee → skip the payment page entirely
+  //   • not paid yet                  → BuyAccessPaymentPage (₹49, one-time)
+  // then the usual safety sheet and a pending request to the seller, who
+  // accepts or declines; chat opens on accept (same as a swap request).
+  Future<bool?> _readLifetimeAccess(String uid) async {
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection('users')
+          .doc(uid)
+          .get();
+      return doc.data()?['hasLifetimeListingAccess'] == true;
+    } catch (_) {
+      // null = "couldn't tell". Deliberately NOT treated as "not paid": that
+      // could send someone who already paid to the payment page again.
+      return null;
+    }
+  }
+
+  Future<void> _startBuyFlow() async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) {
+      _showSnack('Please login to continue.');
+      return;
+    }
+
+    // Spinner on the bottom bar while the (fast) access check runs.
+    setState(() => _isMessaging = true);
+    bool? hasAccess;
+    try {
+      hasAccess = await _readLifetimeAccess(user.uid);
+    } finally {
+      if (mounted) setState(() => _isMessaging = false);
+    }
+    if (!mounted) return;
+    if (hasAccess == null) {
+      _showSnack("Couldn't check your access. Please try again.");
+      return;
+    }
+
+    if (!hasAccess) {
+      final paid = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(builder: (_) => const BuyAccessPaymentPage()),
+      );
+      if (!mounted) return;
+      if (paid != true) {
+        // Edge case: the user paid and then used the system back button on
+        // the success screen instead of Continue. The server may already
+        // have unlocked them — re-check rather than make them stop here.
+        final nowUnlocked = await _readLifetimeAccess(user.uid);
+        if (!mounted) return;
+        if (nowUnlocked != true) {
+          // paid == false → they DID pay but confirmation is still pending
+          // (the webhook finishes it). Say so, instead of silently doing
+          // nothing; paid == null → they just backed out, no message.
+          if (paid == false) {
+            _showSnack("Payment received — buying unlocks as soon as it's "
+                "confirmed. Try again in a minute.");
+          }
+          return;
+        }
+      }
+    }
+
+    await _showSafetyThenChat(const [], isBuy: true);
   }
 
   // ─── SWAP PRODUCT SELECTOR ────────────────────────────────────────────────
   Future<void> _showSwapSheet() async {
-    await _loadMyProducts();
+    try {
+      await _loadMyProducts();
+    } catch (_) {
+      if (mounted) _showSnack("Couldn't load your products. Please try again.");
+      return;
+    }
     if (!mounted) return;
+
+    // Set when the user taps "Add a new product" inside the sheet, so the
+    // add-product navigation can run AFTER the sheet has closed.
+    bool addProductTapped = false;
 
     await showModalBottomSheet(
       context:            context,
@@ -990,38 +1107,120 @@ class _UserProductDetailsPageState extends State<UserProductDetailsPage> {
               _selectedSwapProductId == id ? null : id; // deselect on re-tap
             });
           },
+          onAddProduct: () {
+            addProductTapped = true;
+            Navigator.pop(ctx);
+          },
           onConfirm: () {
             Navigator.pop(ctx);
             if (_selectedSwapProductId == null) return; // guard
             final selected = _myProducts
                 .where((p) => p['id'] == _selectedSwapProductId)
                 .toList();
-            _showSafetyThenChat(selected);
+            // NEW: optional "sweeten your offer" step before the safety sheet.
+            _showExtraOfferThenSafety(selected);
           },
         );
       }),
     );
+
+    if (addProductTapped && mounted) {
+      await _addProductThenReopenSheet();
+    }
+  }
+
+  // ─── ADD A NEW PRODUCT, THEN CONTINUE THE SWAP ───────────────────────────
+  // Opens the normal listing screen. When the user comes back, the product
+  // list is re-fetched, the newest listing they just added (if any) is
+  // preselected, and the swap sheet reopens so they can continue right away.
+  // The listing screen's own rules still apply (including its listing fee for
+  // users without lifetime access) — nothing about that is bypassed here.
+  Future<void> _addProductThenReopenSheet() async {
+    final idsBefore = _myProducts.map((p) => p['id'] as String).toSet();
+
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const UserProductListingPage()),
+    );
+    if (!mounted) return;
+
+    _myProductsLoaded = false; // force a fresh fetch
+    try {
+      await _loadMyProducts();
+    } catch (_) {
+      if (mounted) _showSnack("Couldn't refresh your products. Please try again.");
+      return;
+    }
+    if (!mounted) return;
+
+    final added = _myProducts
+        .where((p) => !idsBefore.contains(p['id']))
+        .toList();
+    if (added.isNotEmpty) {
+      int ms(dynamic t) => t is Timestamp ? t.millisecondsSinceEpoch : 0;
+      added.sort((a, b) => ms(b['createdAt']).compareTo(ms(a['createdAt'])));
+      _selectedSwapProductId = added.first['id'] as String;
+    }
+
+    await _showSwapSheet();
+  }
+
+  // ─── OPTIONAL EXTRA OFFER (swap requests only) ───────────────────────────
+  // After the user has picked the product they're offering, offer them the
+  // chance to add something on top — "I Can Add Another Product" or "I Can
+  // Pay an Additional Amount", each with an optional note — so the seller can
+  // see the full offer on the Swap Requests screen before accepting.
+  //   • "No thanks" / Skip  → send exactly as before
+  //   • dismissing the sheet → cancels (same as dismissing the safety sheet)
+  // Buy requests never come through here: there's nothing to add to.
+  Future<void> _showExtraOfferThenSafety(
+      List<Map<String, dynamic>> selected) async {
+    if (selected.isEmpty || !mounted) return;
+    final primaryId = selected.first['id'];
+    final others =
+    _myProducts.where((p) => p['id'] != primaryId).toList();
+
+    final extra = await showModalBottomSheet<_ExtraOfferResult>(
+      context:            context,
+      isScrollControlled: true,
+      backgroundColor:    Colors.transparent,
+      builder: (_) => _ExtraOfferSheet(otherProducts: others),
+    );
+    if (extra == null || !mounted) return; // dismissed → cancel
+
+    // "Another product" becomes the 2nd entry of offeredProducts, so every
+    // existing screen that lists what's on offer (requests, chat banner,
+    // mark-successful, auto-cancel of competing requests) just works.
+    final offered = [
+      ...selected,
+      if (extra.product != null) extra.product!,
+    ];
+    await _showSafetyThenChat(offered, extraOffer: extra.toMap());
   }
 
   // ─── SAFETY SHEET → CHAT ─────────────────────────────────────────────────
   Future<void> _showSafetyThenChat(
-      List<Map<String, dynamic>> swapProducts) async {
+      List<Map<String, dynamic>> swapProducts,
+      {bool isBuy = false, Map<String, dynamic>? extraOffer}) async {
     await showModalBottomSheet(
       context:            context,
       isScrollControlled: true,
       backgroundColor:    Colors.transparent,
       isDismissible:      true,
       builder: (_) => _SafetyCautionSheet(
+        isBuy: isBuy,
         onConfirm: () {
           Navigator.pop(context);
-          _sendSwapRequest(swapProducts);
+          _sendSwapRequest(swapProducts, isBuy: isBuy, extraOffer: extraOffer);
         },
       ),
     );
   }
 
   // ─── SEND SWAP REQUEST ────────────────────────────────────────────────────
-  Future<void> _sendSwapRequest(List<Map<String, dynamic>> swapProducts) async {
+  Future<void> _sendSwapRequest(
+      List<Map<String, dynamic>> swapProducts,
+      {bool isBuy = false, Map<String, dynamic>? extraOffer}) async {
     setState(() => _isMessaging = true);
     final sellerId = widget.productData['userId'] as String;
     try {
@@ -1075,6 +1274,11 @@ class _UserProductDetailsPageState extends State<UserProductDetailsPage> {
         toUserImage: _sellerImage!,
         listedProduct: listedProduct,
         offeredProducts: offeredProducts,
+        // NEW: 'buy' requests carry no offered products; the seller sees
+        // "wants to buy" instead of "wants to swap".
+        requestType: isBuy ? 'buy' : 'swap',
+        // NEW: null when the user skipped the extra offer.
+        extraOffer: extraOffer,
       );
 
       if (!mounted) return;
@@ -1309,17 +1513,556 @@ class _ImageCarouselState extends State<_ImageCarousel> {
 // ─────────────────────────────────────────────────────────────────────────────
 // SWAP SHEET
 // ─────────────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// NEW: CHOICE SHEET — shown first when "Send swap request" is tapped.
+// Pops with the chosen _SwapChoice (or null if dismissed).
+// ─────────────────────────────────────────────────────────────────────────────
+class _SwapChoiceSheet extends StatelessWidget {
+  const _SwapChoiceSheet();
+
+  @override
+  Widget build(BuildContext context) {
+    final rl = _RL.of(context);
+    return Container(
+      decoration: const BoxDecoration(
+        color:        Colors.white,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(rl.hPad, 14, rl.hPad, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 40, height: 4,
+                  decoration: BoxDecoration(
+                      color:        Colors.grey[300],
+                      borderRadius: BorderRadius.circular(2)),
+                ),
+              ),
+              const SizedBox(height: 18),
+              const Text('How would you like to proceed?',
+                  style: TextStyle(
+                      fontSize:      18,
+                      fontWeight:    FontWeight.w800,
+                      color:         _T.textDark,
+                      letterSpacing: -0.3)),
+              const SizedBox(height: 4),
+              Text('Choose one to continue',
+                  style: TextStyle(fontSize: 12.5, color: Colors.grey[500])),
+              const SizedBox(height: 18),
+              _option(
+                context,
+                icon:     Icons.swap_horiz_rounded,
+                color:    _T.teal,
+                bg:       _T.tealLight,
+                title:    'I Have a Product to Exchange',
+                subtitle: 'Pick or add your product and send a swap request',
+                choice:   _SwapChoice.haveProduct,
+              ),
+              const SizedBox(height: 12),
+              _option(
+                context,
+                icon:     Icons.shopping_bag_outlined,
+                color:    _T.purple,
+                bg:       _T.lightPurple,
+                title:    'I Don\'t Have a Product, but I Can Buy It',
+                subtitle: 'Send a buy request to the seller. A one-time '
+                    'lifetime access fee applies if you haven\'t paid it yet',
+                choice:   _SwapChoice.buyIt,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _option(
+      BuildContext context, {
+        required IconData   icon,
+        required Color      color,
+        required Color      bg,
+        required String     title,
+        required String     subtitle,
+        required _SwapChoice choice,
+      }) {
+    return Material(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: () => Navigator.pop(context, choice),
+        child: Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: color.withOpacity(0.35), width: 1.5),
+          ),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(11),
+                decoration: BoxDecoration(
+                    color: bg, borderRadius: BorderRadius.circular(14)),
+                child: Icon(icon, color: color, size: 24),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title,
+                        style: const TextStyle(
+                            fontSize:   14.5,
+                            fontWeight: FontWeight.w700,
+                            color:      _T.textDark)),
+                    const SizedBox(height: 3),
+                    Text(subtitle,
+                        style: const TextStyle(
+                            fontSize: 12, height: 1.35, color: _T.textMid)),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Icon(Icons.chevron_right_rounded, color: Colors.grey[400]),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// NEW: EXTRA OFFER — optional step between "choose product" and the safety
+// sheet. Pops with an _ExtraOfferResult ("none" when skipped) or null if the
+// sheet was dismissed (which cancels sending).
+// ─────────────────────────────────────────────────────────────────────────────
+class _ExtraOfferResult {
+  final String? type;                  // null = no extra offer | 'product' | 'cash'
+  final Map<String, dynamic>? product; // the additional product ('product')
+  final int? amount;                   // rupees ('cash')
+  final String message;                // optional note, already trimmed
+
+  const _ExtraOfferResult({
+    this.type,
+    this.product,
+    this.amount,
+    this.message = '',
+  });
+
+  const _ExtraOfferResult.none() : this();
+
+  /// Shape stored on the swapRequests doc (see lib/chats/extra_offer.dart),
+  /// or null when there's no extra offer.
+  Map<String, dynamic>? toMap() {
+    if (type == 'product') return {'type': 'product', 'message': message};
+    if (type == 'cash')    return {'type': 'cash', 'amount': amount, 'message': message};
+    return null;
+  }
+}
+
+class _ExtraOfferSheet extends StatefulWidget {
+  /// The user's other listed products (everything except the one already
+  /// chosen as the main offer).
+  final List<Map<String, dynamic>> otherProducts;
+  const _ExtraOfferSheet({required this.otherProducts});
+
+  @override
+  State<_ExtraOfferSheet> createState() => _ExtraOfferSheetState();
+}
+
+class _ExtraOfferSheetState extends State<_ExtraOfferSheet> {
+  String? _mode;            // null | 'product' | 'cash'
+  String? _extraProductId;
+  final _amountCtrl  = TextEditingController();
+  final _messageCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    _messageCtrl.dispose();
+    super.dispose();
+  }
+
+  int? get _amount => int.tryParse(_amountCtrl.text.trim());
+
+  bool get _valid {
+    if (_mode == 'product') return _extraProductId != null;
+    if (_mode == 'cash') {
+      final a = _amount;
+      return a != null && a > 0 && a <= kExtraOfferMaxAmount;
+    }
+    return false;
+  }
+
+  void _toggleMode(String mode) {
+    setState(() {
+      // Tapping the selected card again clears it (back to "no extra offer").
+      _mode = _mode == mode ? null : mode;
+    });
+  }
+
+  void _submit() {
+    if (!_valid) return;
+    Map<String, dynamic>? product;
+    if (_mode == 'product') {
+      product = widget.otherProducts
+          .firstWhere((p) => p['id'] == _extraProductId);
+    }
+    Navigator.pop(
+      context,
+      _ExtraOfferResult(
+        type:    _mode,
+        product: product,
+        amount:  _mode == 'cash' ? _amount : null,
+        message: _messageCtrl.text.trim(),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rl          = _RL.of(context);
+    final mq          = MediaQuery.of(context);
+    final hasOthers   = widget.otherProducts.isNotEmpty;
+
+    return Container(
+      constraints: BoxConstraints(maxHeight: mq.size.height * 0.92),
+      decoration: const BoxDecoration(
+        color:        Colors.white,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      // Lifts the whole sheet above the keyboard while typing.
+      padding: EdgeInsets.only(bottom: mq.viewInsets.bottom),
+      child: SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(rl.hPad, 14, rl.hPad, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 40, height: 4,
+                  decoration: BoxDecoration(
+                      color:        Colors.grey[300],
+                      borderRadius: BorderRadius.circular(2)),
+                ),
+              ),
+              const SizedBox(height: 18),
+              Row(children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color:        _T.lightPurple,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Icon(Icons.local_offer_outlined,
+                      color: _T.purple, size: 22),
+                ),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Sweeten your offer',
+                          style: TextStyle(
+                              fontSize:   17,
+                              fontWeight: FontWeight.w700,
+                              color:      _T.textDark)),
+                      SizedBox(height: 2),
+                      Text('Optional — help them say yes',
+                          style: TextStyle(fontSize: 12, color: _T.textLight)),
+                    ],
+                  ),
+                ),
+              ]),
+              const SizedBox(height: 18),
+
+              _modeCard(
+                mode:     'product',
+                icon:     Icons.add_box_outlined,
+                title:    'I Can Add Another Product',
+                subtitle: hasOthers
+                    ? 'Include a second product in your offer'
+                    : 'You have no other listed products',
+                enabled:  hasOthers,
+              ),
+              const SizedBox(height: 10),
+              _modeCard(
+                mode:     'cash',
+                icon:     Icons.currency_rupee_rounded,
+                title:    'I Can Pay an Additional Amount',
+                subtitle: 'Add some cash on top of your product',
+                enabled:  true,
+              ),
+
+              // ── Product picker ────────────────────────────────────────
+              if (_mode == 'product') ...[
+                const SizedBox(height: 14),
+                const Text('Which product?',
+                    style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: _T.textDark)),
+                const SizedBox(height: 8),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 220),
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount:  widget.otherProducts.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    itemBuilder: (_, i) => _productRow(widget.otherProducts[i]),
+                  ),
+                ),
+              ],
+
+              // ── Amount ────────────────────────────────────────────────
+              if (_mode == 'cash') ...[
+                const SizedBox(height: 14),
+                const Text('Additional amount',
+                    style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: _T.textDark)),
+                const SizedBox(height: 8),
+                TextField(
+                  controller:   _amountCtrl,
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.digitsOnly,
+                    LengthLimitingTextInputFormatter(7), // ≤ ₹99,99,999
+                  ],
+                  onChanged: (_) => setState(() {}),
+                  decoration: _fieldDecoration(hint: 'e.g. 500', prefix: '₹ '),
+                ),
+              ],
+
+              // ── Optional message (only once an extra is chosen) ──────
+              if (_mode != null) ...[
+                const SizedBox(height: 14),
+                const Text('Message (optional)',
+                    style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: _T.textDark)),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _messageCtrl,
+                  minLines:   2,
+                  maxLines:   3,
+                  maxLength:  kExtraOfferMaxMessage,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: _fieldDecoration(
+                    hint: _mode == 'cash'
+                        ? 'e.g. I can pay this extra if you agree'
+                        : 'e.g. I can also include my second item',
+                  ),
+                ),
+              ],
+
+              const SizedBox(height: 18),
+              SizedBox(
+                width: double.infinity,
+                height: 50,
+                child: ElevatedButton(
+                  onPressed: _valid ? _submit : null,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor:         _T.purple,
+                    foregroundColor:         Colors.white,
+                    disabledBackgroundColor: _T.purple.withOpacity(0.35),
+                    disabledForegroundColor: Colors.white70,
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14)),
+                  ),
+                  child: const Text('Add to my offer',
+                      style: TextStyle(
+                          fontSize: 15, fontWeight: FontWeight.w700)),
+                ),
+              ),
+              const SizedBox(height: 6),
+              SizedBox(
+                width: double.infinity,
+                child: TextButton(
+                  onPressed: () =>
+                      Navigator.pop(context, const _ExtraOfferResult.none()),
+                  style: TextButton.styleFrom(foregroundColor: _T.textMid),
+                  child: const Text('No thanks, send as is',
+                      style: TextStyle(
+                          fontSize: 13.5, fontWeight: FontWeight.w600)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  InputDecoration _fieldDecoration({required String hint, String? prefix}) {
+    OutlineInputBorder border(Color c) => OutlineInputBorder(
+      borderRadius: BorderRadius.circular(12),
+      borderSide:   BorderSide(color: c),
+    );
+    return InputDecoration(
+      hintText:   hint,
+      hintStyle:  const TextStyle(color: _T.textLight, fontSize: 13),
+      prefixText: prefix,
+      filled:     true,
+      fillColor:  Colors.grey.shade50,
+      contentPadding:
+      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      enabledBorder: border(Colors.grey.shade200),
+      focusedBorder: border(_T.purple),
+    );
+  }
+
+  Widget _modeCard({
+    required String   mode,
+    required IconData icon,
+    required String   title,
+    required String   subtitle,
+    required bool     enabled,
+  }) {
+    final selected = _mode == mode;
+    return Opacity(
+      opacity: enabled ? 1 : 0.5,
+      child: Material(
+        color: selected ? _T.lightPurple.withOpacity(0.6) : Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: enabled ? () => _toggleMode(mode) : null,
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: selected ? _T.purple : Colors.grey.shade200,
+                width: selected ? 1.6 : 1.2,
+              ),
+            ),
+            child: Row(children: [
+              Container(
+                padding: const EdgeInsets.all(9),
+                decoration: BoxDecoration(
+                    color: _T.lightPurple,
+                    borderRadius: BorderRadius.circular(12)),
+                child: Icon(icon, color: _T.purple, size: 20),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title,
+                        style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: _T.textDark)),
+                    const SizedBox(height: 2),
+                    Text(subtitle,
+                        style: const TextStyle(
+                            fontSize: 12, color: _T.textMid)),
+                  ],
+                ),
+              ),
+              Icon(
+                selected
+                    ? Icons.check_circle_rounded
+                    : Icons.radio_button_unchecked_rounded,
+                color: selected ? _T.purple : Colors.grey.shade400,
+                size: 22,
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _productRow(Map<String, dynamic> p) {
+    final selected = p['id'] == _extraProductId;
+    final images   = (p['images'] as List?) ?? [];
+    final imageUrl = images.isNotEmpty ? images.first as String? : null;
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: () => setState(() => _extraProductId = p['id'] as String?),
+      child: Container(
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          color: selected ? _T.lightPurple.withOpacity(0.5) : Colors.white,
+          border: Border.all(
+              color: selected ? _T.purple : Colors.grey.shade200,
+              width: selected ? 1.5 : 1),
+        ),
+        child: Row(children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              width: 44, height: 44,
+              color: Colors.grey[200],
+              child: imageUrl != null && imageUrl.isNotEmpty
+                  ? Image.network(
+                imageUrl,
+                fit: BoxFit.cover,
+                cacheWidth: 132,
+                errorBuilder: (_, __, ___) => const Icon(
+                    Icons.image_not_supported, size: 18),
+              )
+                  : const Icon(Icons.image_outlined, size: 18),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              (p['title'] as String?)?.isNotEmpty == true
+                  ? p['title'] as String
+                  : 'Untitled',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: _T.textDark),
+            ),
+          ),
+          Icon(
+            selected
+                ? Icons.check_circle_rounded
+                : Icons.radio_button_unchecked_rounded,
+            color: selected ? _T.purple : Colors.grey.shade400,
+            size: 20,
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
 class _SwapSheet extends StatelessWidget {
   final List<Map<String, dynamic>> myProducts;
   final String?               selectedId;      // ← single nullable id
   final void Function(String) onToggle;
   final VoidCallback          onConfirm;
+  // NEW: "Add a new product" — closes the sheet and opens the listing screen.
+  final VoidCallback          onAddProduct;
 
   const _SwapSheet({
     required this.myProducts,
     required this.selectedId,
     required this.onToggle,
     required this.onConfirm,
+    required this.onAddProduct,
   });
 
   @override
@@ -1378,6 +2121,17 @@ class _SwapSheet extends StatelessWidget {
                   ],
                 ),
               ),
+              // NEW: add a product without leaving the swap flow.
+              TextButton.icon(
+                onPressed: onAddProduct,
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: const Text('Add new',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                style: TextButton.styleFrom(
+                  foregroundColor: _T.purple,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+              ),
             ]),
           ),
 
@@ -1406,9 +2160,25 @@ class _SwapSheet extends StatelessWidget {
                           fontSize:   15,
                           fontWeight: FontWeight.w600)),
                   const SizedBox(height: 4),
-                  const Text('List a product first to propose a swap',
+                  const Text('Add a product to propose a swap',
                       style: TextStyle(
                           color: _T.textLight, fontSize: 12)),
+                  const SizedBox(height: 16),
+                  ElevatedButton.icon(
+                    onPressed: onAddProduct,
+                    icon: const Icon(Icons.add_rounded, size: 18),
+                    label: const Text('Add a product',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: _T.purple,
+                      foregroundColor: Colors.white,
+                      elevation: 0,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 20, vertical: 12),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12)),
+                    ),
+                  ),
                 ],
               ),
             )
@@ -1584,7 +2354,10 @@ class _SwapSheet extends StatelessWidget {
 // ─────────────────────────────────────────────────────────────────────────────
 class _SafetyCautionSheet extends StatefulWidget {
   final VoidCallback onConfirm;
-  const _SafetyCautionSheet({required this.onConfirm});
+  // NEW: buy requests get their own wording — the swap copy says "Never pay
+  // or ask for money", which would flatly contradict buying something.
+  final bool isBuy;
+  const _SafetyCautionSheet({required this.onConfirm, this.isBuy = false});
 
   @override
   State<_SafetyCautionSheet> createState() => _SafetyCautionSheetState();
@@ -1649,10 +2422,12 @@ class _SafetyCautionSheetState extends State<_SafetyCautionSheet> {
                     ),
                   ),
                   const SizedBox(height: 14),
-                  const Center(
+                  // FIX: was `const Center(...)`, which can't contain the runtime
+                  // value `widget.isBuy` (invalid_constant). Dropped the const.
+                  Center(
                     child: Text(
-                      'Before you swap',
-                      style: TextStyle(
+                      widget.isBuy ? 'Before you buy' : 'Before you swap',
+                      style: const TextStyle(
                           fontSize:      20,
                           fontWeight:    FontWeight.w800,
                           color:         _T.textDark,
@@ -1677,8 +2452,12 @@ class _SafetyCautionSheetState extends State<_SafetyCautionSheet> {
                     icon:   Icons.currency_rupee_rounded,
                     iconBg: const Color(0xFFFCEBEB),
                     iconFg: const Color(0xFFC62828),
-                    title:  'Exchanges only — no money',
-                    body:   'SwapNow is for item-for-item swaps. Never pay or ask for money.',
+                    title:  widget.isBuy
+                        ? 'Pay the seller only in person'
+                        : 'Exchanges only — no money',
+                    body:   widget.isBuy
+                        ? 'SwapNow doesn\'t handle payments between users. Agree the price in chat and pay only after you\'ve checked the item — never in advance.'
+                        : 'SwapNow is for item-for-item swaps. Never pay or ask for money.',
                   ),
                   const SizedBox(height: 10),
                   _rule(
@@ -1687,7 +2466,9 @@ class _SafetyCautionSheetState extends State<_SafetyCautionSheet> {
                     iconBg: const Color(0xFFE8EAF6),
                     iconFg: const Color(0xFF283593),
                     title:  'Verify before you exchange',
-                    body:   'Check the item in person or via video call before agreeing to swap.',
+                    body:   widget.isBuy
+                        ? 'Check the item in person or via video call before agreeing to buy.'
+                        : 'Check the item in person or via video call before agreeing to swap.',
                   ),
                   const SizedBox(height: 10),
                   _rule(
@@ -1705,7 +2486,9 @@ class _SafetyCautionSheetState extends State<_SafetyCautionSheet> {
                     iconBg: const Color(0xFFFFF8E1),
                     iconFg: const Color(0xFFF57F17),
                     title:  'SwapNow is a platform, not a guarantor',
-                    body:   'We connect users but aren\'t responsible for exchanges or disputes.',
+                    body:   widget.isBuy
+                        ? 'We connect users but aren\'t responsible for purchases or disputes.'
+                        : 'We connect users but aren\'t responsible for exchanges or disputes.',
                   ),
                   const SizedBox(height: 22),
 

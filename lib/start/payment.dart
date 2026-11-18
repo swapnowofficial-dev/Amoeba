@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'package:amoeba/start/payment_fail.dart';
+import 'package:amoeba/start/payment_recovery.dart';
 import 'package:amoeba/start/payment_success.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_svg/svg.dart';
+import 'package:flutter/services.dart'; // NEW: status-bar icon style over the purple header
 import 'package:razorpay_flutter/razorpay_flutter.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -29,48 +30,42 @@ const int _kAmountPaise = 9900; // ₹99.00
 // resets the "processing" UI so the user isn't stuck with a disabled button.
 const Duration _kProcessingTimeout = Duration(seconds: 90);
 
+// ── Design tokens ──────────────────────────────────────────────────────────
+// NEW (UI redesign): one place for the page's colours. All `const`, so nothing
+// is allocated per build (the old code called withOpacity() in build()).
+class _C {
+  static const purple = Color(0xFF5800B3);
+  static const deep   = Color(0xFF26004D);
+  static const tint   = Color(0xFFEDE7F6);
+  static const bg     = Color(0xFFF7F4FB);
+  static const ink    = Color(0xFF1A1A2E);
+  static const muted  = Color(0xFF6B6B80);
+  static const green  = Color(0xFF1B8A4C);
+}
+
 // ── Responsive helper ──────────────────────────────────────────────────────
 class _Resp {
   final double w;
-  final double h;
   final bool isSmall; // < 360 dp wide  (Galaxy A series, etc.)
-  final bool isLarge; // > 600 dp wide  (tablets, foldables)
 
-  const _Resp({
-    required this.w,
-    required this.h,
-    required this.isSmall,
-    required this.isLarge,
-  });
+  const _Resp({required this.w, required this.isSmall});
 
   // FIX(perf): MediaQuery.sizeOf() instead of MediaQuery.of().size — scopes
   // the InheritedWidget dependency to just the `size` aspect, so unrelated
   // MediaQuery changes (text scale, padding, etc.) don't trigger a rebuild.
   factory _Resp.of(BuildContext ctx) {
-    final s = MediaQuery.sizeOf(ctx);
-    return _Resp(
-      w: s.width,
-      h: s.height,
-      isSmall: s.width < 360,
-      isLarge: s.width >= 600,
-    );
+    final width = MediaQuery.sizeOf(ctx).width;
+    return _Resp(w: width, isSmall: width < 360);
   }
 
-  // clamp a fraction of screen width between [min] and [max] dp
-  double wf(double frac, {double min = 0, double max = double.infinity}) =>
-      (w * frac).clamp(min, max);
+  bool get isLarge => w >= 600;
 
-  // clamp a fraction of screen height
-  double hf(double frac, {double min = 0, double max = double.infinity}) =>
-      (h * frac).clamp(min, max);
+  /// Side padding. Content is capped at 560dp wide; on tablets the extra
+  /// width becomes gutter, while the purple header still runs edge to edge.
+  double get gutter => w > 600 ? (w - 560) / 2 : 20;
 
-  double get hPad => isLarge ? 32 : 18;
-  double get titleSize => isSmall ? 20 : (isLarge ? 30 : 24);
-  double get bodySize => isSmall ? 14 : (isLarge ? 18 : 16);
-  double get featureSize => isSmall ? 14 : (isLarge ? 18 : 16);
-  double get btnHeight => isSmall ? 50 : (isLarge ? 64 : 56);
-  double get btnRadius => isLarge ? 18 : 14;
-  double get iconSize => isSmall ? 18 : (isLarge ? 24 : 20);
+  double get titleSize => isSmall ? 24 : (isLarge ? 34 : 28);
+  double get btnHeight => isSmall ? 52 : 58;
 }
 
 class PaymentPage extends StatefulWidget {
@@ -100,11 +95,16 @@ class _PaymentPageState extends State<PaymentPage>
   // change every time Remote Config resolved.
   String _razorpayKey = _kRazorpayKeyFallback;
 
-  // Initialized in initState — AnimationController requires vsync (this),
-  // which is only valid after the mixin is attached, so late is correct here.
-  // We guard build() with a null-aware fallback to prevent any premature access.
-  AnimationController? _fadeCtrl;
-  Animation<double>? _fadeAnim;
+  // NEW (UI redesign): one controller drives a short staggered entrance —
+  // header fades in, then the price card, then the benefits list. `late
+  // final` because AnimationController needs `vsync: this`, which is only
+  // valid once initState runs.
+  late final AnimationController _anim;
+  late final Animation<double> _heroIn;
+  late final Animation<double> _cardIn;
+  late final Animation<double> _listIn;
+  static final Tween<Offset> _slideUp =
+  Tween(begin: const Offset(0, 0.08), end: Offset.zero);
 
   @override
   void initState() {
@@ -116,10 +116,14 @@ class _PaymentPageState extends State<PaymentPage>
     _razorpay.on(Razorpay.EVENT_EXTERNAL_WALLET, _handleExternalWallet);
 
     // Safe to use `this` as vsync now that super.initState() has run.
-    _fadeCtrl = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 600));
-    _fadeAnim = CurvedAnimation(parent: _fadeCtrl!, curve: Curves.easeOut);
-    _fadeCtrl!.forward();
+    _anim = AnimationController(
+        vsync: this, duration: const Duration(milliseconds: 900))
+      ..forward();
+    Animation<double> stagger(double begin, double end) => CurvedAnimation(
+        parent: _anim, curve: Interval(begin, end, curve: Curves.easeOutCubic));
+    _heroIn = stagger(0.0, 0.55);
+    _cardIn = stagger(0.20, 0.70);
+    _listIn = stagger(0.40, 1.0);
 
     _loadRazorpayKey();
   }
@@ -154,7 +158,7 @@ class _PaymentPageState extends State<PaymentPage>
   void dispose() {
     _processingTimeoutTimer?.cancel();
     _razorpay.clear();
-    _fadeCtrl?.dispose();
+    _anim.dispose();
     _isProcessingNotifier.dispose();
     super.dispose();
   }
@@ -288,7 +292,11 @@ class _PaymentPageState extends State<PaymentPage>
     } on FirebaseFunctionsException catch (e) {
       debugPrint('createRazorpayOrder rejected: ${e.code} ${e.message}');
       _stopProcessing();
-      _showErrorSnack("Could not start payment. Please try again.");
+      // NEW: the server won't take the ₹99 twice — this is also what you hit
+      // if your first payment is still being confirmed in the background.
+      _showErrorSnack(e.code == 'already-exists'
+          ? "You've already paid — your account is being activated."
+          : "Could not start payment. Please try again.");
       return;
     } catch (e) {
       debugPrint('createRazorpayOrder call error: $e');
@@ -387,50 +395,59 @@ class _PaymentPageState extends State<PaymentPage>
     //    'done') so that if the user closes the app right after paying,
     //    Wrapper resumes them on StartingPage instead of dropping them
     //    straight into the home shell.
-    try {
-      final callable =
-      FirebaseFunctions.instance.httpsCallable('verifyPayment');
-      final result = await callable.call({
+    // NEW: verify with retry, and if the app can't reach the server wait for
+    // the Razorpay webhook to confirm server-side (payment_recovery.dart) —
+    // instead of showing an error for a payment that DID go through.
+    final result = await confirmPaymentWithRecovery(
+      callableName: 'verifyPayment',
+      paymentId: paymentId,
+      payload: {
         'orderId': orderId,
         'paymentId': paymentId,
         'signature': signature,
-      }).timeout(const Duration(seconds: 15));
+      },
+    );
+    if (!mounted) return;
 
-      final verified = (result.data as Map)['verified'] == true;
-      if (!verified) {
-        throw Exception('Server did not confirm verification.');
-      }
-
-      if (!mounted) return;
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(
-          builder: (_) => PaymentSuccessPage(
-            paymentId: paymentId,
-            time: now.toIso8601String(),
+    switch (result.outcome) {
+      case PaymentConfirmOutcome.confirmed:
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(
+            builder: (_) => PaymentSuccessPage(
+              paymentId: paymentId,
+              time: now.toIso8601String(),
+            ),
           ),
-        ),
-      );
-    } on FirebaseFunctionsException catch (e) {
-      debugPrint('verifyPayment rejected: ${e.code} ${e.message}');
-      _stopProcessing();
-      if (!mounted) return;
-      // Payment went through on Razorpay's side but server verification
-      // failed or the signature didn't match — don't grant access, and
-      // don't tell the user it succeeded. Send them to support instead of
-      // the failure page, since money may have actually moved.
-      _showErrorSnack(
-          "Payment received but verification failed. Contact support with "
-              "payment ID: $paymentId");
-    } catch (e) {
-      debugPrint('verifyPayment call error: $e');
-      _stopProcessing();
-      if (!mounted) return;
-      // Network/timeout — payment likely succeeded but we couldn't confirm.
-      // Same reasoning: don't show success, don't lose the payment ID.
-      _showErrorSnack(
-          "Couldn't confirm payment right now. Contact support with "
-              "payment ID: $paymentId if this persists.");
+        );
+        break;
+
+      case PaymentConfirmOutcome.rejected:
+        _stopProcessing();
+        // The server definitively refused this payment (wrong account,
+        // amount mismatch, bad signature…). Money may still have moved, so
+        // send them to support rather than the generic failure page.
+        _showErrorSnack(
+            "Payment received but verification failed. Contact support with "
+                "payment ID: $paymentId");
+        break;
+
+      case PaymentConfirmOutcome.pending:
+        _stopProcessing();
+        // Paid but not confirmed yet — the webhook will finish it. Tell them
+        // so (and not to pay again) instead of showing an error.
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => PaymentPendingPage(
+              paymentId: paymentId,
+              message: 'Your registration payment is being confirmed. This '
+                  'usually takes under a minute and happens automatically.',
+              onDone: () => Navigator.of(context).pop(),
+            ),
+          ),
+        );
+        break;
     }
   }
 
@@ -494,270 +511,469 @@ class _PaymentPageState extends State<PaymentPage>
   }
 
   // ── Build ──────────────────────────────────────────────────────────────────
-
+  // NEW (UI redesign). Layout, top to bottom:
+  //   • purple gradient header (title + subtitle) with the price card
+  //     overlapping its bottom edge,
+  //   • a "What you get" card (icon + title + one-line description each),
+  //   • a pinned bottom bar with the pay button, so it's always in reach
+  //     however small the screen or large the text size.
+  // Only the pay button listens to `_isProcessingNotifier`, exactly as
+  // before — starting/stopping a payment never rebuilds the rest of the page.
   @override
   Widget build(BuildContext context) {
     final r = _Resp.of(context);
+    final rupees = (_kAmountPaise / 100).toStringAsFixed(0);
 
-    return Scaffold(
-      body: Stack(
-        children: [
-          // Background
-          Positioned.fill(
-            child: Image.asset(
-              'assets/images/bg.png',
-              fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => Container(color: Colors.white),
-            ),
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      // Light status-bar icons, because the header behind them is dark.
+      value: SystemUiOverlayStyle.light
+          .copyWith(statusBarColor: Colors.transparent),
+      child: Scaffold(
+        backgroundColor: _C.bg,
+        body: SingleChildScrollView(
+          physics: const ClampingScrollPhysics(),
+          child: Column(
+            children: [
+              _buildHeader(r, rupees),
+              // The price card hangs 52dp below the header (see
+              // _buildHeader) — reserve that space plus a gap.
+              const SizedBox(height: 52 + 20),
+              _reveal(
+                _listIn,
+                Padding(
+                  padding: EdgeInsets.symmetric(horizontal: r.gutter),
+                  child: _buildBenefits(),
+                ),
+              ),
+              const SizedBox(height: 28),
+            ],
           ),
+        ),
+        bottomNavigationBar: _buildBottomBar(r, rupees),
+      ),
+    );
+  }
 
-          SafeArea(
-            child: FadeTransition(
-              opacity: _fadeAnim ?? const AlwaysStoppedAnimation(1.0),
-              child: Center(
-                // ✅ Caps max width on tablets/large screens
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 560),
-                  child: Padding(
-                    padding: EdgeInsets.symmetric(horizontal: r.hPad),
+  // Fade + slight rise, driven by one of the staggered animations.
+  Widget _reveal(Animation<double> a, Widget child) => FadeTransition(
+    opacity: a,
+    child: SlideTransition(position: a.drive(_slideUp), child: child),
+  );
+
+  // ── Header + overlapping price card ───────────────────────────────────────
+  Widget _buildHeader(_Resp r, String rupees) {
+    final topInset = MediaQuery.paddingOf(context).top;
+
+    return Stack(
+      clipBehavior: Clip.none, // the price card deliberately overflows
+      children: [
+        FadeTransition(
+          opacity: _heroIn,
+          child: ClipRRect(
+            borderRadius:
+            const BorderRadius.vertical(bottom: Radius.circular(36)),
+            child: Container(
+              width: double.infinity,
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [_C.purple, _C.deep],
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                ),
+              ),
+              child: Stack(
+                children: [
+                  // Soft decorative circles.
+                  Positioned(top: -50, right: -40, child: _blob(180, 0x1AFFFFFF)),
+                  Positioned(bottom: -60, left: -50, child: _blob(150, 0x14FFFFFF)),
+                  Padding(
+                    // Bottom padding leaves room for the top half of the
+                    // price card, which sits over the header's lower edge.
+                    padding: EdgeInsets.fromLTRB(
+                        r.gutter, topInset + 28, r.gutter, 96),
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        SizedBox(height: r.hf(0.05, min: 16, max: 48)),
-
-                        // ── Title ──────────────────────────────────────────
-                        Text(
-                          "Registration Fee",
-                          style: TextStyle(
-                            fontSize: r.titleSize,
-                            fontWeight: FontWeight.w700,
-                            color: Colors.black,
-                            letterSpacing: -0.3,
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: const Color(0x26FFFFFF),
+                            borderRadius: BorderRadius.circular(20),
                           ),
-                        ),
-
-                        SizedBox(height: r.hf(0.015, min: 8, max: 20)),
-
-                        // ── Illustration ───────────────────────────────────
-                        SizedBox(
-                          width: r.wf(0.34, min: 100, max: 180),
-                          height: r.wf(0.34, min: 100, max: 180),
-                          child: SvgPicture.asset(
-                            'assets/images/price_details.svg',
-                            fit: BoxFit.contain,
-                          ),
-                        ),
-
-                        SizedBox(height: r.hf(0.018, min: 8, max: 20)),
-
-                        // ── Lifetime Access badge ──────────────────────────
-                        OutlinedButton(
-                          onPressed: null,
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: const Color(0xFF5800B3),
-                            side: const BorderSide(
-                                color: Color(0xFF5800B3), width: 1.4),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(30),
-                            ),
-                            padding: EdgeInsets.symmetric(
-                              horizontal: r.wf(0.07, min: 20, max: 48),
-                              vertical: r.hf(0.012, min: 8, max: 14),
-                            ),
-                          ),
-                          child: Text(
-                            'Lifetime Access',
-                            style: TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontSize: r.bodySize - 1,
-                              color: const Color(0xFF5800B3),
-                            ),
-                          ),
-                        ),
-
-                        SizedBox(height: r.hf(0.045, min: 12, max: 32)),
-
-                        // ── Features list ──────────────────────────────────
-                        // FIX(perf): pass the already-computed `r` down
-                        // instead of each _FeatureLabel calling _Resp.of()
-                        // (and therefore MediaQuery.sizeOf()) independently
-                        // — that was 6 redundant lookups + object
-                        // constructions on every single build.
-                        Expanded(
-                          child: ListView(
-                            padding: EdgeInsets.zero,
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              _FeatureLabel("Unlimited access to features", r),
-                              _FeatureLabel("Priority customer support", r),
-                              _FeatureLabel("All updates included", r),
-                              _FeatureLabel(
-                                  "One-time payment, no hidden charges", r),
-                              _FeatureLabel("Instant account activation", r),
-                              _FeatureLabel(
-                                  "Secure & encrypted transactions", r),
+                              Icon(Icons.lock_open_rounded,
+                                  size: 14, color: Colors.white),
+                              SizedBox(width: 6),
+                              Text(
+                                'ONE-TIME REGISTRATION',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 1,
+                                  color: Colors.white,
+                                ),
+                              ),
                             ],
                           ),
                         ),
-
-                        SizedBox(height: r.hf(0.015, min: 8, max: 20)),
-
-                        // ── CTA button ─────────────────────────────────────
-                        // FIX(perf): isolated to _isProcessingNotifier — only
-                        // this button rebuilds when payment starts/stops
-                        // processing, not the background, illustration, or
-                        // feature list.
-                        ValueListenableBuilder<bool>(
-                          valueListenable: _isProcessingNotifier,
-                          builder: (context, isProcessing, _) => SizedBox(
-                            width: double.infinity,
-                            height: r.btnHeight,
-                            child: ElevatedButton(
-                              onPressed: isProcessing ? null : _openCheckout,
-                              style: ElevatedButton.styleFrom(
-                                padding: EdgeInsets.zero,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius:
-                                  BorderRadius.circular(r.btnRadius),
-                                ),
-                                backgroundColor: Colors.transparent,
-                                shadowColor: Colors.transparent,
-                                disabledBackgroundColor: Colors.transparent,
-                                elevation: 0,
-                              ),
-                              child: Ink(
-                                decoration: BoxDecoration(
-                                  gradient: const LinearGradient(
-                                    colors: [
-                                      Color(0xFF5800B3),
-                                      Color(0xFF26004D),
-                                    ],
-                                    begin: Alignment.centerLeft,
-                                    end: Alignment.centerRight,
-                                  ),
-                                  borderRadius:
-                                  BorderRadius.circular(r.btnRadius),
-                                  boxShadow: isProcessing
-                                      ? null
-                                      : const [
-                                    BoxShadow(
-                                      // FIX(perf): pre-computed constant
-                                      // colour — no withOpacity()
-                                      // allocation on every build.
-                                      color: Color(0x595800B3),
-                                      blurRadius: 14,
-                                      offset: Offset(0, 6),
-                                    ),
-                                  ],
-                                ),
-                                child: Container(
-                                  alignment: Alignment.center,
-                                  child: isProcessing
-                                      ? const SizedBox(
-                                    height: 22,
-                                    width: 22,
-                                    child: CircularProgressIndicator(
-                                      color: Colors.white,
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                      : Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(
-                                        "Get Started",
-                                        style: TextStyle(
-                                          fontSize: r.bodySize,
-                                          color: Colors.white,
-                                          fontWeight: FontWeight.w600,
-                                          letterSpacing: 0.3,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      const Icon(
-                                        Icons.arrow_forward_rounded,
-                                        color: Colors.white,
-                                        size: 18,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
+                        const SizedBox(height: 16),
+                        Text(
+                          'Unlock your\nSwapNow account',
+                          style: TextStyle(
+                            fontSize: r.titleSize,
+                            fontWeight: FontWeight.w800,
+                            height: 1.15,
+                            letterSpacing: -0.6,
+                            color: Colors.white,
                           ),
                         ),
-
-                        SizedBox(height: r.hf(0.018, min: 10, max: 20)),
-
-                        // ── Security badge ─────────────────────────────────
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Icon(Icons.lock_outline,
-                                size: 13, color: Colors.grey),
-                            const SizedBox(width: 4),
-                            Text(
-                              "Secured by Razorpay",
-                              style: TextStyle(
-                                fontSize: r.isSmall ? 10 : 12,
-                                color: Colors.grey,
-                              ),
-                            ),
-                          ],
+                        const SizedBox(height: 10),
+                        const Text(
+                          'Pay once and get lifetime access — no subscriptions, '
+                              'no hidden charges.',
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            height: 1.45,
+                            color: Color(0xCCFFFFFF),
+                          ),
                         ),
-
-                        SizedBox(height: r.hf(0.03, min: 12, max: 32)),
                       ],
                     ),
                   ),
-                ),
+                ],
               ),
+            ),
+          ),
+        ),
+
+        // Price card: bottom edge hangs 52dp below the header.
+        Positioned(
+          left: r.gutter,
+          right: r.gutter,
+          bottom: -52,
+          child: _reveal(_cardIn, _buildPriceCard(rupees)),
+        ),
+      ],
+    );
+  }
+
+  Widget _blob(double size, int argb) => Container(
+    width: size,
+    height: size,
+    decoration: BoxDecoration(color: Color(argb), shape: BoxShape.circle),
+  );
+
+  Widget _buildPriceCard(String rupees) {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(22),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x2E5800B3),
+            blurRadius: 28,
+            offset: Offset(0, 12),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Registration fee',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: _C.muted,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    Text(
+                      '₹$rupees',
+                      style: const TextStyle(
+                        fontSize: 38,
+                        height: 1,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -1,
+                        color: _C.purple,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    const Text(
+                      'one-time',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: _C.muted,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: _C.tint,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.all_inclusive_rounded, size: 16, color: _C.purple),
+                SizedBox(width: 6),
+                Text(
+                  'Lifetime',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: _C.purple,
+                  ),
+                ),
+              ],
             ),
           ),
         ],
       ),
     );
   }
-}
 
-// ── Feature row ──────────────────────────────────────────────────────────
-// FIX(perf): Now takes the parent's already-computed `_Resp` instead of
-// calling `_Resp.of(context)` (MediaQuery.sizeOf + object construction)
-// independently for each of the 6 rows on every build.
-class _FeatureLabel extends StatelessWidget {
-  const _FeatureLabel(this.text, this.r);
+  // ── "What you get" ────────────────────────────────────────────────────────
+  // Same six benefits the old list showed, now with an icon and a one-line
+  // description each.
+  static const List<(IconData, String, String)> _benefits = [
+    (Icons.all_inclusive_rounded, 'Unlimited access',
+    'Every feature, no limits'),
+    (Icons.support_agent_rounded, 'Priority support',
+    'Faster help when you need it'),
+    (Icons.system_update_alt_rounded, 'All updates included',
+    'New features at no extra cost'),
+    (Icons.receipt_long_rounded, 'One-time payment',
+    'No subscriptions or hidden charges'),
+    (Icons.bolt_rounded, 'Instant activation',
+    'Start right after you pay'),
+    (Icons.verified_user_rounded, 'Secure transactions',
+    'Encrypted and processed by Razorpay'),
+  ];
 
-  final String text;
-  final _Resp r;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: EdgeInsets.symmetric(vertical: r.isSmall ? 7 : 9),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          SvgPicture.asset(
-            'assets/icons/check.svg',
-            width: r.iconSize,
-            height: r.iconSize,
-            colorFilter: const ColorFilter.mode(
-              Color(0xFF4A0D9E),
-              BlendMode.srcIn,
-            ),
-          ),
-          SizedBox(width: r.isSmall ? 8 : 12),
-          Expanded(
-            child: Text(
-              text,
-              style: TextStyle(
-                fontSize: r.featureSize,
-                fontWeight: FontWeight.w500,
-                color: Colors.black87,
-                height: 1.35,
-              ),
-            ),
+  Widget _buildBenefits() {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(18, 18, 18, 6),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x0F000000),
+            blurRadius: 18,
+            offset: Offset(0, 6),
           ),
         ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'What you get',
+            style: TextStyle(
+              fontSize: 17,
+              fontWeight: FontWeight.w800,
+              letterSpacing: -0.2,
+              color: _C.ink,
+            ),
+          ),
+          const SizedBox(height: 8),
+          for (var i = 0; i < _benefits.length; i++) ...[
+            _benefitRow(_benefits[i].$1, _benefits[i].$2, _benefits[i].$3),
+            if (i != _benefits.length - 1)
+              const Divider(height: 1, thickness: 1, color: Color(0xFFF1EEF6)),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _benefitRow(IconData icon, String title, String subtitle) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12),
+      child: Row(
+        children: [
+          Container(
+            width: 42,
+            height: 42,
+            decoration: BoxDecoration(
+              color: _C.tint,
+              borderRadius: BorderRadius.circular(13),
+            ),
+            child: Icon(icon, size: 21, color: _C.purple),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w700,
+                    color: _C.ink,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    height: 1.3,
+                    color: _C.muted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          const Icon(Icons.check_circle_rounded, size: 19, color: _C.green),
+        ],
+      ),
+    );
+  }
+
+  // ── Pinned bottom bar: pay button + trust line ────────────────────────────
+  Widget _buildBottomBar(_Resp r, String rupees) {
+    return Container(
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+        boxShadow: [
+          BoxShadow(
+            color: Color(0x1A000000),
+            blurRadius: 22,
+            offset: Offset(0, -6),
+          ),
+        ],
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(r.gutter, 16, r.gutter, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // FIX(perf), kept from the old version: only this button
+              // listens to the processing flag, so starting/stopping a
+              // payment never rebuilds the rest of the page.
+              ValueListenableBuilder<bool>(
+                valueListenable: _isProcessingNotifier,
+                builder: (context, isProcessing, _) => SizedBox(
+                  width: double.infinity,
+                  height: r.btnHeight,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: isProcessing
+                            ? const [Color(0xFF8E6BBF), Color(0xFF6B4A94)]
+                            : const [_C.purple, _C.deep],
+                        begin: Alignment.centerLeft,
+                        end: Alignment.centerRight,
+                      ),
+                      borderRadius: BorderRadius.circular(16),
+                      boxShadow: isProcessing
+                          ? null
+                          : const [
+                        BoxShadow(
+                          color: Color(0x595800B3),
+                          blurRadius: 16,
+                          offset: Offset(0, 8),
+                        ),
+                      ],
+                    ),
+                    child: ElevatedButton(
+                      onPressed: isProcessing ? null : _openCheckout,
+                      style: ElevatedButton.styleFrom(
+                        padding: EdgeInsets.zero,
+                        elevation: 0,
+                        backgroundColor: Colors.transparent,
+                        disabledBackgroundColor: Colors.transparent,
+                        shadowColor: Colors.transparent,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                      ),
+                      child: isProcessing
+                          ? const Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          ),
+                          SizedBox(width: 12),
+                          Text(
+                            'Processing…',
+                            style: TextStyle(
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ],
+                      )
+                          : Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            'Pay ₹$rupees & get started',
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.2,
+                              color: Colors.white,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          const Icon(Icons.arrow_forward_rounded,
+                              size: 20, color: Colors.white),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(Icons.lock_outline_rounded, size: 13, color: _C.muted),
+                  SizedBox(width: 5),
+                  Flexible(
+                    child: Text(
+                      'Secured by Razorpay · UPI, Cards, Netbanking',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 11.5, color: _C.muted),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

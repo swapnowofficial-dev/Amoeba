@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'package:amoeba/chats/encryption_service.dart';
 import 'package:amoeba/chats/swap_requests_page.dart';
 import 'package:amoeba/pages/chatspage.dart';
 import 'package:amoeba/pages/homepage.dart';
@@ -158,6 +160,12 @@ class _BottomNavigationState extends State<BottomNavigation> {
     super.initState();
     currentUserId = FirebaseAuth.instance.currentUser!.uid;
 
+    // Warm up the chat encryption key in the background as soon as the
+    // signed-in app shell loads, so by the time the user opens any chat the
+    // key is already in memory and messages show instantly (no blank gap, no
+    // wait). Best-effort: if it fails here, ChatScreen retries on its own.
+    unawaited(EncryptionService().ensureReady().catchError((_) {}));
+
     // ✅ Built once — prevents pages from being recreated on every tab switch
     _pages = [
       const HomePage(),
@@ -230,9 +238,9 @@ class _BottomNavigationState extends State<BottomNavigation> {
         child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
           stream: _notificationsCollection
               .where('read', isEqualTo: false)
-              // PERF: this listener lives for the whole session. Bounded so
-              // a user with a huge unread backlog can't make it unbounded;
-              // the badge only needs a count up to this cap.
+          // PERF: this listener lives for the whole session. Bounded so
+          // a user with a huge unread backlog can't make it unbounded;
+          // the badge only needs a count up to this cap.
               .limit(100)
               .snapshots(),
           builder: (context, snap) {

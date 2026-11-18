@@ -264,6 +264,9 @@ class _ChatsPageState extends State<ChatsPage> {
         return _pill('Sell', const Color(0xFFD84315), Icons.storefront_outlined, rl);
       case 'swap':
         return _pill('Swap', const Color(0xFF00796B), Icons.swap_horiz_rounded, rl);
+    // NEW: chats that came from an accepted buy request.
+      case 'buy':
+        return _pill('Buy', const Color(0xFF6A1B9A), Icons.shopping_bag_outlined, rl);
       default:
         return null;
     }
@@ -428,67 +431,67 @@ class _ChatsPageState extends State<ChatsPage> {
 
   Widget _buildEmptyState(_RL rl) {
     return Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // Layered tinted badge — soft outer ring + solid inner
-                  // circle, matching the empty-state pattern used across
-                  // chats/wishlist/payments/listings/support.
-                  Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      Container(
-                        width: rl.emptyIconSize + 66,
-                        height: rl.emptyIconSize + 66,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: const Color(0xFF4A148C).withOpacity(0.06),
-                        ),
-                      ),
-                      Container(
-                        width: rl.emptyIconSize + 46,
-                        height: rl.emptyIconSize + 46,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: const Color(0xFF4A148C).withOpacity(0.10),
-                        ),
-                      ),
-                      Container(
-                        width: rl.emptyIconSize + 30,
-                        height: rl.emptyIconSize + 30,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: const Color(0xFF4A148C).withOpacity(0.14),
-                        ),
-                        child: Icon(
-                          Icons.chat_bubble_outline_rounded,
-                          size: rl.emptyIconSize * 0.6,
-                          color: const Color(0xFF4A148C),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 24),
-                  Text(
-                    'No chats yet',
-                    style: TextStyle(
-                      color: Colors.black,
-                      fontSize: rl.emptyFontSize,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Start a conversation to see it here',
-                    style: TextStyle(
-                      color: Colors.grey[600],
-                      fontSize: (rl.emptyFontSize ?? 14) * 0.78,
-                    ),
-                    textAlign: TextAlign.center,
-                  ),
-                ],
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Layered tinted badge — soft outer ring + solid inner
+          // circle, matching the empty-state pattern used across
+          // chats/wishlist/payments/listings/support.
+          Stack(
+            alignment: Alignment.center,
+            children: [
+              Container(
+                width: rl.emptyIconSize + 66,
+                height: rl.emptyIconSize + 66,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: const Color(0xFF4A148C).withOpacity(0.06),
+                ),
               ),
-            );
+              Container(
+                width: rl.emptyIconSize + 46,
+                height: rl.emptyIconSize + 46,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: const Color(0xFF4A148C).withOpacity(0.10),
+                ),
+              ),
+              Container(
+                width: rl.emptyIconSize + 30,
+                height: rl.emptyIconSize + 30,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: const Color(0xFF4A148C).withOpacity(0.14),
+                ),
+                child: Icon(
+                  Icons.chat_bubble_outline_rounded,
+                  size: rl.emptyIconSize * 0.6,
+                  color: const Color(0xFF4A148C),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 24),
+          Text(
+            'No chats yet',
+            style: TextStyle(
+              color: Colors.black,
+              fontSize: rl.emptyFontSize,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Start a conversation to see it here',
+            style: TextStyle(
+              color: Colors.grey[600],
+              fontSize: (rl.emptyFontSize ?? 14) * 0.78,
+            ),
+            textAlign: TextAlign.center,
+          ),
+        ],
+      ),
+    );
   }
 
   // ── Build ──────────────────────────────────────────────────────────────────
@@ -658,32 +661,32 @@ class _Partner {
   }) : fetchedAt = fetchedAt ?? DateTime.now();
 
   factory _Partner.fromData(Map<String, dynamic> d) => _Partner(
-        exists: true,
-        name: (d['name'] ?? 'Unknown') as String,
-        profileImage: (d['profileImage'] ?? '') as String,
-        online: (d['online'] ?? false) as bool,
-        banned: (d['banned'] ?? false) as bool,
-      );
+    exists: true,
+    name: (d['name'] ?? 'Unknown') as String,
+    profileImage: (d['profileImage'] ?? '') as String,
+    online: (d['online'] ?? false) as bool,
+    banned: (d['banned'] ?? false) as bool,
+  );
 
   /// Profile fetch failed (offline / transient error): show the chat with a
   /// neutral label rather than hiding it. Dated at the epoch so it counts as
   /// stale and is retried on the very next list change or refresh.
   factory _Partner.unavailable() => _Partner(
-        exists: true,
-        name: 'Chat',
-        profileImage: '',
-        online: false,
-        banned: false,
-        fetchedAt: DateTime.fromMillisecondsSinceEpoch(0),
-      );
+    exists: true,
+    name: 'Chat',
+    profileImage: '',
+    online: false,
+    banned: false,
+    fetchedAt: DateTime.fromMillisecondsSinceEpoch(0),
+  );
 
   factory _Partner.missing() => _Partner(
-        exists: false,
-        name: '',
-        profileImage: '',
-        online: false,
-        banned: false,
-      );
+    exists: false,
+    name: '',
+    profileImage: '',
+    online: false,
+    banned: false,
+  );
 }
 
 // ─── Chat Tile (extracted widget = avoids anonymous closure rebuilds) ─────────
